@@ -926,6 +926,13 @@ def _authorized(handler: BaseHTTPRequestHandler, query: dict) -> bool:
     if not supplied:
         supplied = (query.get("token") or [""])[0].strip()
     if not supplied:
+        raw_cookie = handler.headers.get("Cookie", "")
+        for part in raw_cookie.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "ag_bridge_tok" and v.strip():
+                supplied = v.strip()
+                break
+    if not supplied:
         return False
     return hmac.compare_digest(supplied.encode("utf-8"), TOKEN.encode("utf-8"))
 
@@ -1583,6 +1590,12 @@ def _pair_rate_allow(peer: str) -> bool:
         return True
 
 
+def _identity_mac(nonce: str) -> str:
+    if not TOKEN or not (16 <= len(nonce) <= 128) or not re.fullmatch(r"[A-Za-z0-9_-]+", nonce):
+        return ""
+    return hmac.new(TOKEN.encode("utf-8"), ("ag-bridge-identity:" + nonce).encode("utf-8"), "sha256").hexdigest()
+
+
 def _pair_exchange(pair_code: str, device_id: str, device_name: str, peer: str) -> dict:
     with _pair_lock:
         code = str(_pair_state.get("code") or "")
@@ -1607,6 +1620,7 @@ def _pair_exchange(pair_code: str, device_id: str, device_name: str, peer: str) 
         if not TOKEN:
             raise ApiError(409, "token_not_configured")
         _pair_state.update(code="", expires_at=0.0, fails=0)
+    _close_lan_pair_window()
     audit("pair_exchange_ok", peer=peer, device_id=device_id or None)
     return {
         "ok": True,
@@ -2753,6 +2767,160 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
             pass
 
+    _PT_DASH_CACHE: dict = {}
+
+    def _serve_powertools_dashboard_html(self) -> None:
+        html_file = SCRIPT_DIR / "powertools_dashboard.html"
+        if not html_file.is_file():
+            self._send_json(404, {"ok": False, "error": "dashboard_html_missing"})
+            return
+        raw = html_file.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        if not ALLOW_NO_TOKEN and TOKEN:
+            self.send_header("Set-Cookie", f"ag_bridge_tok={TOKEN}; Path=/ui-plugin/; HttpOnly; SameSite=Lax")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _serve_powertools_dashboard_data(self, query: dict) -> None:
+        preset = (_first(query, "preset") or "7d").strip().lower()
+        if preset not in ("24h", "7d", "30d", "all"):
+            preset = "7d"
+        refresh = (_first(query, "refresh") or "") == "1"
+        now = time.monotonic()
+        cached = self._PT_DASH_CACHE.get(preset)
+        if not refresh and cached and (now - cached[0]) < 15.0:
+            self._send_json(200, cached[1])
+            return
+        script = SCRIPT_DIR / "powertools_dashboard.mjs"
+        if not script.is_file():
+            self._send_json(404, {"ok": False, "error": "dashboard_script_missing"})
+            return
+        try:
+            creation = 0x08000000 if os.name == "nt" else 0
+            out = subprocess.check_output(
+                ["node", str(script), "--preset", preset],
+                timeout=20.0,
+                creationflags=creation,
+            ).decode("utf-8", errors="replace")
+            payload = json.loads(out or "{}")
+            if payload.get("ok"):
+                self._PT_DASH_CACHE[preset] = (now, payload)
+            self._send_json(200, payload)
+        except Exception as e:
+            self._send_json(500, {"ok": False, "error": f"powertools_dashboard_failed: {e}"})
+
+    def _proxy_ui_plugin(self, parsed, method: str) -> None:
+        import plugins_store
+        import urllib.request
+        import urllib.error
+        from urllib.parse import urlencode, parse_qsl, urlsplit
+
+        rest = parsed.path[len("/ui-plugin/"):]
+        parts = rest.split("/")
+        # sidecarId is either "<plugin>/<sidecar>" or "<sidecar>"
+        sidecar_id = ""
+        sub_path = "/"
+        base_url = None
+        if len(parts) >= 2:
+            cand2 = f"{parts[0]}/{parts[1]}"
+            base_url = plugins_store.resolve_ui_plugin_base_url(cand2)
+            if base_url:
+                sidecar_id = cand2
+                sub_path = "/" + "/".join(parts[2:])
+        if not base_url and len(parts) >= 1:
+            cand1 = parts[0]
+            base_url = plugins_store.resolve_ui_plugin_base_url(cand1)
+            if base_url:
+                sidecar_id = cand1
+                sub_path = "/" + "/".join(parts[1:])
+        if not base_url:
+            self._send_json(404, {"ok": False, "error": "ui_plugin_not_running"})
+            return
+
+        base_sp = urlsplit(base_url)
+        upstream_qs = list(parse_qsl(base_sp.query, keep_blank_values=True))
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True):
+            if k == "token":
+                continue
+            upstream_qs.append((k, v))
+        qs_str = urlencode(upstream_qs)
+        target_url = f"{base_sp.scheme}://{base_sp.netloc}{sub_path}" + (f"?{qs_str}" if qs_str else "")
+
+        body_bytes = None
+        if method in ("POST", "PUT", "PATCH"):
+            raw_len = int(self.headers.get("Content-Length", "0").strip() or "0")
+            if 0 < raw_len <= 1024 * 1024:
+                body_bytes = self.rfile.read(raw_len)
+        fwd_headers = {}
+        ct = self.headers.get("Content-Type")
+        if ct:
+            fwd_headers["Content-Type"] = ct
+        accept = self.headers.get("Accept")
+        if accept:
+            fwd_headers["Accept"] = accept
+
+        req = urllib.request.Request(target_url, data=body_bytes, headers=fwd_headers, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=15) as resp:
+                status = resp.status
+                ctype = resp.headers.get("Content-Type", "application/octet-stream")
+                data = resp.read()
+        except urllib.error.HTTPError as e:
+            status = e.code
+            ctype = e.headers.get("Content-Type", "text/plain; charset=utf-8") if e.headers else "text/plain"
+            data = e.read()
+        except Exception as e:
+            self._send_json(502, {"ok": False, "error": f"ui_plugin_proxy_error: {e}"})
+            return
+
+        # Rewrite root-relative paths & patch fetch/XHR/EventSource in HTML so APIs stay under /ui-plugin/<sidecarId>/
+        if "text/html" in ctype.lower():
+            try:
+                import re as _re
+                html_txt = data.decode("utf-8", errors="replace")
+                # Strip upstream CSP meta tags that would block our fetch/XHR path-rewriting shim
+                html_txt = _re.sub(
+                    r'(?is)<meta[^>]+http-equiv\s*=\s*["\']?Content-Security-Policy["\']?[^>]*>',
+                    "",
+                    html_txt,
+                )
+                prefix = f"/ui-plugin/{sidecar_id}/"
+                prefix_no_slash = f"/ui-plugin/{sidecar_id}"
+                shim = (
+                    f'<base href="{prefix}">'
+                    "<script>(function(){"
+                    f"var P='{prefix_no_slash}';"
+                    "function rw(u){if(typeof u!=='string')return u;if(u.indexOf('/')===0&&u.indexOf('//')!==0&&u.indexOf(P+'/')!==0&&u!==P){return P+u;}return u;}"
+                    "var _f=window.fetch;if(_f){window.fetch=function(i,n){if(typeof i==='string')i=rw(i);else if(i&&typeof i.url==='string'){try{i=new Request(rw(i.url),i);}catch(e){}}return _f.call(this,i,n);};}"
+                    "var _o=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=rw(u);return _o.apply(this,arguments);};"
+                    "var _E=window.EventSource;if(_E){window.EventSource=function(u,c){return new _E(rw(u),c);};window.EventSource.prototype=_E.prototype;}"
+                    "})();</script>"
+                )
+                if "<head>" in html_txt:
+                    html_txt = html_txt.replace("<head>", f"<head>{shim}", 1)
+                elif "<head " in html_txt:
+                    idx = html_txt.find(">", html_txt.find("<head "))
+                    if idx > 0:
+                        html_txt = html_txt[:idx + 1] + shim + html_txt[idx + 1:]
+                else:
+                    html_txt = shim + html_txt
+                html_txt = html_txt.replace('src="/', f'src="{prefix}').replace("src='/", f"src='{prefix}")
+                html_txt = html_txt.replace('href="/', f'href="{prefix}').replace("href='/", f"href='{prefix}")
+                data = html_txt.encode("utf-8")
+            except Exception:
+                pass
+
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if not ALLOW_NO_TOKEN and TOKEN:
+            self.send_header("Set-Cookie", f"ag_bridge_tok={TOKEN}; Path=/ui-plugin/; HttpOnly; SameSite=Lax")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _read_json(self, max_bytes: int = 65536) -> dict:
         raw_len = self.headers.get("Content-Length", "0").strip() or "0"
         try:
@@ -2784,6 +2952,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
                 self._send_json(200, _health_payload())
+                return
+            if path == "/identity/challenge" and method == "GET":
+                # Proves this server holds TOKEN without the client ever sending it:
+                # returns HMAC-SHA256(TOKEN, "ag-bridge-identity:" + nonce). Used by the
+                # phone to verify a pushed tunnel URL before trusting it.
+                mac = _identity_mac(_first(query, "nonce").strip())
+                if not mac:
+                    self._send_json(400, {"ok": False, "error": "invalid_nonce"})
+                    return
+                self._send_json(200, {"ok": True, "mac": mac})
                 return
             if path == "/pair/exchange" and method == "POST":
                 self._handle_pair_exchange(peer)
@@ -2843,6 +3021,99 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
             if path == "/usage" and method == "GET":
                 self._send_json(200, _public_usage_payload())
+                return
+
+            if path == "/automations" and method == "GET":
+                import automations_store
+                self._send_json(200, automations_store.list_automations())
+                return
+
+            if path == "/automations/logs" and method == "GET":
+                import automations_store
+                self._send_json(200, automations_store.get_automation_logs(_first(query, "id")))
+                return
+
+            if path == "/automations/create" and method == "POST":
+                import automations_store
+                self._send_json(200, automations_store.create_automation(self._read_json()))
+                return
+
+            if path == "/automations/update" and method == "POST":
+                import automations_store
+                self._send_json(200, automations_store.update_automation(self._read_json()))
+                return
+
+            if path == "/automations/toggle" and method == "POST":
+                import automations_store
+                self._send_json(200, automations_store.toggle_automation(self._read_json()))
+                return
+
+            if path == "/automations/run" and method == "POST":
+                import automations_store
+                self._send_json(200, automations_store.run_automation_now(self._read_json()))
+                return
+
+            if path == "/automations/delete" and method == "POST":
+                import automations_store
+                self._send_json(200, automations_store.delete_automation(self._read_json()))
+                return
+
+            if path == "/plugins/inventory" and method == "GET":
+                import plugins_store
+                force = _first(query, "force").lower() in ("1", "true", "yes")
+                self._send_json(200, plugins_store.list_inventory(force=force))
+                return
+
+            if path == "/plugins/item" and method == "GET":
+                import plugins_store
+                self._send_json(200, plugins_store.read_item_file(_first(query, "relPath", "path")))
+                return
+
+            if path == "/plugins/save-file" and method == "POST":
+                import plugins_store
+                self._send_json(200, plugins_store.save_item_file(self._read_json(131072)))
+                return
+
+            if path == "/plugins/create" and method == "POST":
+                import plugins_store
+                self._send_json(200, plugins_store.create_item(self._read_json(131072)))
+                return
+
+            if path == "/plugins/toggle" and method == "POST":
+                import plugins_store
+                self._send_json(200, plugins_store.toggle_plugin(self._read_json()))
+                return
+
+            if path == "/plugins/delete" and method == "POST":
+                import plugins_store
+                self._send_json(200, plugins_store.delete_item(self._read_json()))
+                return
+
+            if path == "/plugins/asset" and method == "GET":
+                import plugins_store
+                res = plugins_store.read_asset_bytes(_first(query, "relPath", "path"))
+                if res is None:
+                    self._send_json(404, {"ok": False, "error": "asset_not_found"})
+                    return
+                raw_bytes, mime = res
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(raw_bytes)))
+                self.send_header("Cache-Control", "public, max-age=300")
+                self.end_headers()
+                self.wfile.write(raw_bytes)
+                return
+
+            if parsed.path.rstrip("/") == "/ui-plugin/agy-powertools/dashboard" and method == "GET":
+                self._serve_powertools_dashboard_html()
+                return
+
+            if parsed.path == "/ui-plugin/agy-powertools/dashboard/api/data" and method == "GET":
+                self._serve_powertools_dashboard_data(query)
+                return
+
+            if parsed.path.startswith("/ui-plugin/"):
+                self._proxy_ui_plugin(parsed, method)
                 return
 
             if path == "/mentions" and method == "GET":
@@ -3425,7 +3696,7 @@ def main() -> int:
     parser.add_argument("--pair-url", default="",
                         help="Advertised bridge URL embedded in pairing payload (default: BRIDGE_PUBLIC_URL or local URL)")
     parser.add_argument("--lan-auto-pair", action="store_true",
-                        help="Respond to UDP LAN discovery (port 45876) and issue one-time pair codes to private LAN devices")
+                        help="Respond to UDP LAN discovery (port 45876); one-time pair codes are only issued while a pairing window is open (see open_pair_window.py)")
     args = parser.parse_args()
 
     if args.pair or args.rotate_token:
@@ -3502,6 +3773,31 @@ def _local_ip_for_peer(peer_ip: str) -> str:
             return "127.0.0.1"
 
 
+PAIR_WINDOW_FILE = SCRIPT_DIR / "pair-window.flag"
+
+
+def _lan_pair_window_open() -> bool:
+    """True only while a user-opened pairing window (epoch seconds in PAIR_WINDOW_FILE) is active."""
+    try:
+        until = float(PAIR_WINDOW_FILE.read_text(encoding="utf-8").strip() or "0")
+    except Exception:
+        return False
+    if time.time() < until:
+        return True
+    try:
+        PAIR_WINDOW_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return False
+
+
+def _close_lan_pair_window() -> None:
+    try:
+        PAIR_WINDOW_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _start_lan_discovery_responder(http_port: int, lan_auto_pair: bool = False) -> None:
     import socket
 
@@ -3531,20 +3827,62 @@ def _start_lan_discovery_responder(http_port: int, lan_auto_pair: bool = False) 
                 if not msg.startswith("AG_BRIDGE_DISCOVER"):
                     continue
                 lan_ip = _local_ip_for_peer(peer_ip)
+                tunnel_url = ""
+                try:
+                    tf = SCRIPT_DIR / "bridge-tunnel-url.txt"
+                    if tf.is_file():
+                        tunnel_url = tf.read_text(encoding="utf-8", errors="ignore").strip()
+                except Exception:
+                    pass
                 payload: dict = {
                     "type": "ag_bridge_announce",
                     "url": f"http://{lan_ip}:{http_port}",
+                    "tunnel_url": tunnel_url,
                     "host": hostname,
                     "version": VERSION,
                 }
-                if lan_auto_pair and TOKEN:
+                # Security: never hand out pair codes to anyone who asks. A code is only
+                # included while the user has explicitly opened a pairing window on this PC
+                # (open_pair_window.py), and the window closes after the first exchange.
+                if lan_auto_pair and TOKEN and _lan_pair_window_open():
                     pair_info = _create_pair_state()
                     payload["pair_code"] = pair_info.get("pair_code") or pair_info.get("code") or ""
                 sock.sendto(json.dumps(payload).encode("utf-8"), addr)
             except Exception:
                 time.sleep(0.2)
 
+    def _beacon_loop() -> None:
+        hostname = socket.gethostname()
+        while True:
+            try:
+                lan_ip = _local_ip_for_peer("192.168.0.1")
+                tunnel_url = ""
+                try:
+                    tf = SCRIPT_DIR / "bridge-tunnel-url.txt"
+                    if tf.is_file():
+                        tunnel_url = tf.read_text(encoding="utf-8", errors="ignore").strip()
+                except Exception:
+                    pass
+                payload: dict = {
+                    "type": "ag_bridge_announce",
+                    "url": f"http://{lan_ip}:{http_port}",
+                    "tunnel_url": tunnel_url,
+                    "host": hostname,
+                    "version": VERSION,
+                }
+                if lan_auto_pair and TOKEN and _lan_pair_window_open():
+                    pair_info = _create_pair_state()
+                    payload["pair_code"] = pair_info.get("pair_code") or pair_info.get("code") or ""
+                data = json.dumps(payload).encode("utf-8")
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as bs:
+                    bs.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    bs.sendto(data, ("255.255.255.255", 45877))
+            except Exception:
+                pass
+            time.sleep(10.0)
+
     threading.Thread(target=_loop, name="lan-udp-discovery", daemon=True).start()
+    threading.Thread(target=_beacon_loop, name="lan-udp-beacon", daemon=True).start()
 
 
 def fcm_push_available() -> bool:

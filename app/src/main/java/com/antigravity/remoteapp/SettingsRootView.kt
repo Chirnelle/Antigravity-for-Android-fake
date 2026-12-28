@@ -17,6 +17,8 @@ class SettingsRootView(context: Context) : ShellSubPageView(context, R.string.pr
     var onOpenDataStorage: (() -> Unit)? = null
 
     private val rows = ArrayList<ShellRowView>()
+    private val projectsCard: LinearLayout
+    private val projectRows = ArrayList<ShellRowView>()
 
     init {
         val prefCard = addCardSection("Preferences")
@@ -26,26 +28,59 @@ class SettingsRootView(context: Context) : ShellSubPageView(context, R.string.pr
         addCardDivider(prefCard)
         addCardItem(prefCard, R.drawable.ic_mic, "Voice") { onOpenOfficialSection?.invoke("Voice") }
         addCardDivider(prefCard)
-        addCardItem(prefCard, R.drawable.ic_keyboard, "Keyboard Shortcuts") { onOpenOfficialSection?.invoke("Keyboard Shortcuts") }
+        addCardItem(prefCard, R.drawable.ic_notifications, "Notifications") { onOpenOfficialSection?.invoke("Notifications") }
 
         val agentCard = addCardSection("Agent")
-        addCardItem(agentCard, R.drawable.ic_upgrade, "Models & Usage") { onOpenOfficialSection?.invoke("Models & Usage") }
+        addCardItem(agentCard, R.drawable.ic_settings_models, "Models") { onOpenOfficialSection?.invoke("Models") }
+        addCardDivider(agentCard)
+        addCardItem(agentCard, R.drawable.ic_settings_usage, "Usage") { onOpenOfficialSection?.invoke("Usage") }
         addCardDivider(agentCard)
         addCardItem(agentCard, R.drawable.ic_shield_check, "Permissions") { onOpenOfficialSection?.invoke("Permissions") }
+        addCardDivider(agentCard)
+        addCardItem(agentCard, R.drawable.ic_settings_browser, "Browser") { onOpenOfficialSection?.invoke("Browser") }
 
         val systemCard = addCardSection("System")
-        addCardItem(systemCard, R.drawable.ic_monitor, "Environments") { onOpenOfficialSection?.invoke("Environments") }
+        addCardItem(systemCard, R.drawable.ic_nav_terminal, "Environments") { onOpenOfficialSection?.invoke("Environments") }
         addCardDivider(systemCard)
         addCardItem(systemCard, R.drawable.ic_feedback, "Give Feedback") { onOpenOfficialSection?.invoke("Give Feedback") }
+
+        projectsCard = addCardSection("Projects")
+        setProjects(emptyList())
+
+        val unlinkedCard = addCardSection("Not in Project")
+        addCardItem(unlinkedCard, R.drawable.ic_nav_chat_outline, "Conversations") { onOpenOfficialSection?.invoke("Conversations") }
 
         val appCard = addCardSection("App")
         addCardItem(appCard, R.drawable.ic_link, "Connection") { onOpenConnection?.invoke() }
         addCardDivider(appCard)
-        addCardItem(appCard, R.drawable.ic_notifications, "Notifications") { onOpenNotifications?.invoke() }
-        addCardDivider(appCard)
         addCardItem(appCard, R.drawable.ic_storage, "Data & Storage") { onOpenDataStorage?.invoke() }
 
         applyPalette()
+    }
+
+    /** Populates the Projects card with the connected PC's projects. */
+    fun setProjects(projects: List<String>) {
+        projectsCard.removeAllViews()
+        projectRows.clear()
+        val unique = projects.map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals("No Project", true) && !it.equals("Select project", true) }
+            .distinct()
+        if (unique.isEmpty()) {
+            val emptyRow = ShellRowView(
+                context, palette, R.drawable.ic_folder, "No synced projects yet",
+                summary = "Open a PC new-chat or web settings to sync", showChevron = false
+            )
+            projectRows.add(emptyRow)
+            projectsCard.addView(emptyRow)
+            return
+        }
+        unique.forEachIndexed { idx, name ->
+            if (idx > 0) addCardDivider(projectsCard)
+            val row = ShellRowView(context, palette, R.drawable.ic_folder, name, summary = null, showChevron = true)
+            row.setOnClickListener { onOpenOfficialSection?.invoke(name) }
+            projectRows.add(row)
+            projectsCard.addView(row)
+        }
     }
 
     private fun addCardItem(card: LinearLayout, iconRes: Int, title: String, onClick: () -> Unit) {
@@ -58,5 +93,6 @@ class SettingsRootView(context: Context) : ShellSubPageView(context, R.string.pr
     override fun applyPalette() {
         super.applyPalette()
         rows.forEach { it.applyPalette(palette) }
+        projectRows.forEach { it.applyPalette(palette) }
     }
 }

@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Powertools</title>
+<style>
+  :root {
+    --bg: #F8F9FA;
+    --card: #FFFFFF;
+    --border: #EAECEF;
+    --text: #1F1F1F;
+    --muted: #5F6368;
+    --sub: #80868B;
+    --blue: #4285F4;
+    --blue-soft: #E8F0FE;
+    --green: #34A853;
+    --red: #EA4335;
+    --orange: #D97736;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+    font-size: 13.5px; line-height: 1.45;
+  }
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(255,255,255,0.96); backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 14px 8px;
+  }
+  .top-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 16px; }
+  .brand-ico {
+    width: 26px; height: 26px; border-radius: 7px; background: var(--blue-soft);
+    display: inline-flex; align-items: center; justify-content: center; color: var(--blue);
+  }
+  .top-actions { display: flex; align-items: center; gap: 6px; }
+  .btn-chip {
+    border: 1px solid var(--border); background: #fff; color: var(--muted);
+    border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+    text-decoration: none;
+  }
+  .btn-chip.active { background: var(--blue-soft); color: var(--blue); border-color: transparent; font-weight: 500; }
+  .tabs {
+    display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none;
+    margin-top: 8px; padding-bottom: 2px;
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab {
+    flex: 0 0 auto; padding: 5px 12px; border-radius: 999px;
+    color: var(--muted); font-size: 13px; cursor: pointer; border: none; background: transparent;
+  }
+  .tab.active { background: #EEF1F5; color: var(--text); font-weight: 600; }
+  .wrap { padding: 12px 14px 48px; max-width: 820px; margin: 0 auto; }
+  .range-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+  .range-pills { display: flex; gap: 6px; }
+  .range-meta { font-size: 11.5px; color: var(--sub); }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 13px 14px; margin-bottom: 12px;
+  }
+  .kpi-grid .card { margin-bottom: 0; }
+  .card-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .card-title { font-size: 13px; color: var(--muted); font-weight: 500; }
+  .kpi-val { font-size: 24px; font-weight: 700; letter-spacing: -0.5px; margin: 2px 0 4px; }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); }
+  .dot-g { color: var(--green); } .dot-r { color: var(--red); } .dot-b { color: var(--sub); }
+  .spark { width: 100%; height: 30px; margin-top: 8px; display: block; }
+  .seg-group { display: inline-flex; background: #F1F3F4; border-radius: 999px; padding: 2px; gap: 2px; }
+  .seg-btn { border: none; background: transparent; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; color: var(--muted); cursor: pointer; }
+  .seg-btn.active { background: #fff; color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+  .hm-wrap { overflow-x: auto; padding-bottom: 4px; }
+  .hm-row { display: flex; align-items: center; gap: 3px; margin-bottom: 3px; }
+  .hm-day { width: 38px; flex: 0 0 38px; font-size: 11px; color: var(--sub); }
+  .hm-cell { width: 11px; height: 11px; border-radius: 2.5px; flex: 0 0 11px; background: #EEF1F5; }
+  .health-row { display: flex; align-items: center; gap: 8px; margin: 7px 0; }
+  .health-name { width: 116px; flex: 0 0 116px; font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .health-cells { flex: 1; display: grid; grid-template-columns: repeat(32, 1fr); gap: 2px; }
+  .h-cell { height: 12px; border-radius: 2px; background: #EEF1F5; }
+  .h-cell.g { background: #5BB974; } .h-cell.r { background: #EA4335; } .h-cell.b { background: #AECBFA; }
+  .health-pct { width: 38px; text-align: right; font-size: 11.5px; color: var(--muted); }
+  .donut-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 12px; }
+  .donut-grid .card { margin-bottom: 0; }
+  .donut-body { display: flex; align-items: center; gap: 14px; }
+  .donut-svg { width: 108px; height: 108px; flex: 0 0 108px; }
+  .legend { flex: 1; min-width: 0; }
+  .leg-row { display: flex; align-items: center; gap: 6px; font-size: 12px; margin: 5px 0; }
+  .leg-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
+  .leg-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .leg-val { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .list-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 0; border-bottom: 1px solid #F1F3F4;
+  }
+  .list-row:last-child { border-bottom: none; }
+  .row-main { min-width: 0; flex: 1; }
+  .row-title { font-weight: 500; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-sub { font-size: 11.5px; color: var(--sub); margin-top: 2px; }
+  .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #F1F3F4; color: var(--muted); }
+  .badge.ok { background: #E6F4EA; color: #137333; }
+  .badge.err { background: #FCE8E6; color: #C5221F; }
+  .empty { text-align: center; color: var(--sub); padding: 32px 12px; }
+  .tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .tbl th, .tbl td { padding: 8px 6px; border-bottom: 1px solid #F1F3F4; text-align: left; }
+  .tbl th { color: var(--sub); font-weight: 500; }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="top-row">
+    <div class="brand">
+      <span class="brand-ico">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2" fill="#E8F0FE"/>
+          <line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2" fill="#E8F0FE"/>
+          <line x1="4" y1="18" x2="20" y2="18"/><circle cx="10" cy="18" r="2" fill="#E8F0FE"/>
+        </svg>
+      </span>
+      Powertools
+    </div>
+    <div class="top-actions">
+      <a class="btn-chip" id="inspectorLink" href="/ui-plugin/agy-powertools/inspector/">状态设置</a>
+      <button class="btn-chip" onclick="loadData(true)">↻ 刷新</button>
+    </div>
+  </div>
+  <div class="tabs" id="navTabs">
+    <button class="tab active" data-tab="overview">概览</button>
+    <button class="tab" data-tab="requests">请求事件</button>
+    <button class="tab" data-tab="errors">错误事件</button>
+    <button class="tab" data-tab="projects">项目</button>
+    <button class="tab" data-tab="pricing">价格</button>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="range-bar">
+    <div class="range-pills" id="rangePills">
+      <button class="btn-chip" data-preset="24h">24h</button>
+      <button class="btn-chip active" data-preset="7d">7天</button>
+      <button class="btn-chip" data-preset="30d">30天</button>
+      <button class="btn-chip" data-preset="all">全部</button>
+    </div>
+    <div class="range-meta" id="rangeMeta">加载中…</div>
+  </div>
+  <div id="app"><div class="empty">正在读取 Powertools 数据…</div></div>
+</div>
+
+<script>
+const PALETTE = ['#4285F4', '#D97736', '#34A853', '#A142F4', '#FABB05', '#24C1E0', '#EA4335'];
+let currentTab = 'overview';
+let currentPreset = '7d';
+let hmMetric = 'tokens';
+let lastData = null;
+
+function fmtNum(n) {
+  n = Number(n || 0);
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(2) + 'K';
+  return String(Math.round(n));
+}
+function fmtUsd(n) { return '$' + Number(n || 0).toFixed(2); }
+function fmtTime(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const p = v => String(v).padStart(2, '0');
+  return `${p(d.getMonth()+1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function sparkSvg(points, key) {
+  const vals = (points || []).map(p => Number(p[key] || 0));
+  if (!vals.length) return '';
+  const max = Math.max(...vals, 1);
+  const w = 180, h = 28;
+  const pts = vals.map((v, i) => `${(i / Math.max(1, vals.length - 1)) * w},${h - (v / max) * (h - 4) - 2}`).join(' ');
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><polyline fill="none" stroke="#4285F4" stroke-width="1.6" points="${pts}"/></svg>`;
+}
+
+function donutSvg(items, total, centerTop, centerSub) {
+  const r = 38, c = 2 * Math.PI * r;
+  let offset = 0;
+  let segs = '';
+  items.slice(0, 6).forEach((it, idx) => {
+    const frac = total > 0 ? it.val / total : 0;
+    const len = frac * c;
+    if (len > 0.2) {
+      segs += `<circle cx="54" cy="54" r="${r}" fill="none" stroke="${PALETTE[idx % PALETTE.length]}" stroke-width="11" stroke-dasharray="${len} ${c - len}" stroke-dashoffset="${-offset}" transform="rotate(-90 54 54)"/>`;
+      offset += len;
+    }
+  });
+  return `<svg class="donut-svg" viewBox="0 0 108 108">
+    <circle cx="54" cy="54" r="${r}" fill="none" stroke="#EEF1F5" stroke-width="11"/>
+    ${segs}
+    <text x="54" y="51" text-anchor="middle" font-size="13" font-weight="700" fill="#1F1F1F">${esc(centerTop)}</text>
+    <text x="54" y="65" text-anchor="middle" font-size="10" fill="#80868B">${esc(centerSub)}</text>
+  </svg>`;
+}
+
+function renderOverview(d) {
+  const s = d.summary || {};
+  const kpis = `
+    <div class="kpi-grid">
+      <div class="card">
+        <div class="card-title">请求次数</div>
+        <div class="kpi-val">${fmtNum(s.requests)}</div>
+        <div class="kpi-sub">
+          <span class="dot-g">● ${s.success||0} 成功</span> ·
+          <span class="dot-r">● ${s.errors||0} 错误</span> ·
+          <span class="dot-b">${s.recorded||0} 已记录</span>
+        </div>
+        ${sparkSvg(s.points, 'requests')}
+      </div>
+      <div class="card">
+        <div class="card-title">累计 Token</div>
+        <div class="kpi-val">${fmtNum(s.tokens)}</div>
+        <div class="kpi-sub">${fmtNum(s.inputTokens)} 输入 / ${fmtNum(s.outputTokens)} 输出<br>缓存命中 ${s.cacheHitRate||0}% (${fmtNum(s.cacheReadTokens)})</div>
+        ${sparkSvg(s.points, 'tokens')}
+      </div>
+      <div class="card">
+        <div class="card-title">费用</div>
+        <div class="kpi-val">${fmtUsd(s.cost)}</div>
+        <div class="kpi-sub">单次均价 ${fmtUsd(s.avgCost)}<br>已定价 ${s.priced||0} / ${s.requests||0} 次请求</div>
+        ${sparkSvg(s.points, 'cost')}
+      </div>
+    </div>`;
+
+  // Heatmap
+  let hmMax = 0;
+  (d.heatmap || []).forEach(r => r.hours.forEach(h => { if (h[hmMetric] > hmMax) hmMax = h[hmMetric]; }));
+  const hmRows = (d.heatmap || []).map(r => {
+    const cells = r.hours.map(h => {
+      const v = h[hmMetric] || 0;
+      const ratio = hmMax > 0 ? v / hmMax : 0;
+      const bg = ratio <= 0 ? '#EEF1F5' : ratio < 0.25 ? '#D2E3FC' : ratio < 0.55 ? '#8AB4F8' : ratio < 0.8 ? '#4285F4' : '#1A56DB';
+      return `<span class="hm-cell" style="background:${bg}"></span>`;
+    }).join('');
+    return `<div class="hm-row"><span class="hm-day">${esc(r.day)}</span>${cells}</div>`;
+  }).join('');
+  const heatmapCard = `
+    <div class="card">
+      <div class="card-hd">
+        <span class="card-title">用量热力图（近 7 天 × 24h）</span>
+        <div class="seg-group">
+          <button class="seg-btn ${hmMetric==='tokens'?'active':''}" onclick="setHm('tokens')">Token</button>
+          <button class="seg-btn ${hmMetric==='requests'?'active':''}" onclick="setHm('requests')">请求</button>
+          <button class="seg-btn ${hmMetric==='cost'?'active':''}" onclick="setHm('cost')">费用</button>
+        </div>
+      </div>
+      <div class="hm-wrap">${hmRows || '<div class="empty">暂无热力图数据</div>'}</div>
+    </div>`;
+
+  // Model health timeline
+  const healthRows = (d.models || []).map(m => {
+    const cells = (m.healthBuckets || []).map(b => `<span class="h-cell ${b===1?'g':b===-1?'r':b===2?'b':''}"></span>`).join('');
+    const denom = (m.success || 0) + (m.errors || 0);
+    const pct = denom > 0 ? Math.round((m.success / denom) * 100) + '%' : '-';
+    return `<div class="health-row"><span class="health-name" title="${esc(m.label)}">${esc(m.label)}</span><div class="health-cells">${cells}</div><span class="health-pct">${pct}</span></div>`;
+  }).join('');
+  const healthCard = `
+    <div class="card">
+      <div class="card-hd"><span class="card-title">模型健康时间线</span></div>
+      ${healthRows || '<div class="empty">暂无模型记录</div>'}
+    </div>`;
+
+  // Token & Cost Donuts
+  const tokItems = (d.models || []).map(m => ({ name: m.label, val: m.tokens || 0 })).filter(x => x.val > 0);
+  const costItems = (d.models || []).map(m => ({ name: m.label, val: m.cost || 0 })).filter(x => x.val > 0);
+  const legHtml = (items, total, fmt) => items.slice(0, 5).map((it, idx) => {
+    const pct = total > 0 ? ((it.val / total) * 100).toFixed(1) + '%' : '0%';
+    return `<div class="leg-row"><span class="leg-dot" style="background:${PALETTE[idx % PALETTE.length]}"></span><span class="leg-name">${esc(it.name)}</span><span class="leg-val">${fmt(it.val)} · ${pct}</span></div>`;
+  }).join('');
+
+  const donuts = `
+    <div class="donut-grid">
+      <div class="card">
+        <div class="card-hd"><span class="card-title">Token 分布</span></div>
+        <div class="donut-body">
+          ${donutSvg(tokItems, s.tokens || 0, fmtNum(s.tokens), 'Token')}
+          <div class="legend">${legHtml(tokItems, s.tokens || 0, fmtNum) || '<div class="row-sub">暂无数据</div>'}</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-hd"><span class="card-title">费用分布</span></div>
+        <div class="donut-body">
+          ${donutSvg(costItems, s.cost || 0, fmtUsd(s.cost), '费用 (USD)')}
+          <div class="legend">${legHtml(costItems, s.cost || 0, fmtUsd) || '<div class="row-sub">暂无数据</div>'}</div>
+        </div>
+      </div>
+    </div>`;
+
+  // Top projects preview
+  const projRows = (d.projects || []).slice(0, 6).map(p => `
+    <div class="list-row">
+      <div class="row-main"><div class="row-title">${esc(p.name)}</div><div class="row-sub">${p.requests} 次请求 · ${fmtUsd(p.cost)}</div></div>
+      <div class="leg-val">${fmtNum(p.tokens)}</div>
+    </div>`).join('');
+  const projCard = `
+    <div class="card">
+      <div class="card-hd"><span class="card-title">项目用量统计</span></div>
+      ${projRows || '<div class="empty">暂无项目数据</div>'}
+    </div>`;
+
+  return kpis + heatmapCard + healthCard + donuts + projCard;
+}
+
+function renderRequests(d) {
+  const rows = (d.recentRequests || []).map(r => `
+    <div class="list-row">
+      <div class="row-main">
+        <div class="row-title">${esc(r.model || 'Unknown')} <span class="badge ${r.status==='success'?'ok':r.status==='error'?'err':''}">${esc(r.status)}</span></div>
+        <div class="row-sub">${fmtTime(r.ts)} · 输入 ${fmtNum(r.inputTokens)} · 缓存 ${fmtNum(r.cacheReadTokens)} · 输出 ${fmtNum(r.outputTokens)}${r.project ? ' · ' + esc(r.project) : ''}</div>
+      </div>
+      <div class="leg-val">${fmtUsd(r.cost)}</div>
+    </div>`).join('');
+  return `<div class="card">${rows || '<div class="empty">暂无请求事件</div>'}</div>`;
+}
+
+function renderErrors(d) {
+  const rows = (d.recentErrors || []).map(e => `
+    <div class="list-row">
+      <div class="row-main">
+        <div class="row-title">${esc(e.model || 'Error')} ${e.code ? `<span class="badge err">${esc(e.code)}</span>` : ''}</div>
+        <div class="row-sub">${fmtTime(e.ts)} · ${esc(e.message)}</div>
+      </div>
+    </div>`).join('');
+  return `<div class="card">${rows || '<div class="empty">当前时间段无错误事件</div>'}</div>`;
+}
+
+function renderProjects(d) {
+  const rows = (d.projects || []).map(p => `
+    <div class="list-row">
+      <div class="row-main"><div class="row-title">${esc(p.name)}</div><div class="row-sub">${p.requests} 次请求</div></div>
+      <div style="text-align:right"><div class="row-title">${fmtNum(p.tokens)}</div><div class="row-sub">${fmtUsd(p.cost)}</div></div>
+    </div>`).join('');
+  return `<div class="card">${rows || '<div class="empty">暂无项目统计</div>'}</div>`;
+}
+
+function renderPricing(d) {
+  const rows = (d.rates || []).map(r => `
+    <tr><td>${esc(r.model)}</td><td>$${r.input}</td><td>$${r.cache}</td><td>$${r.output}</td></tr>`).join('');
+  return `<div class="card"><div class="card-hd"><span class="card-title">模型参考单价（USD / 1M Tokens）</span></div>
+    <table class="tbl"><thead><tr><th>模型</th><th>输入</th><th>缓存</th><th>输出</th></tr></thead><tbody>${rows || '<tr><td colspan="4" class="empty">暂无定价表</td></tr>'}</tbody></table></div>`;
+}
+
+function render() {
+  if (!lastData) return;
+  const meta = document.getElementById('rangeMeta');
+  meta.textContent = `${fmtTime(lastData.rangeStart)} - ${fmtTime(lastData.rangeEnd)}`;
+  const app = document.getElementById('app');
+  if (currentTab === 'overview') app.innerHTML = renderOverview(lastData);
+  else if (currentTab === 'requests') app.innerHTML = renderRequests(lastData);
+  else if (currentTab === 'errors') app.innerHTML = renderErrors(lastData);
+  else if (currentTab === 'projects') app.innerHTML = renderProjects(lastData);
+  else if (currentTab === 'pricing') app.innerHTML = renderPricing(lastData);
+}
+
+function setHm(m) { hmMetric = m; render(); }
+
+async function loadData(force) {
+  const app = document.getElementById('app');
+  if (!lastData || force) app.innerHTML = '<div class="empty">正在读取 Powertools 数据…</div>';
+  try {
+    const qs = new URLSearchParams({ preset: currentPreset });
+    if (force) qs.set('refresh', '1');
+    const urlTok = new URLSearchParams(location.search).get('token');
+    if (urlTok) qs.set('token', urlTok);
+    const resp = await fetch(`/ui-plugin/agy-powertools/dashboard/api/data?${qs.toString()}`);
+    const data = await resp.json();
+    if (!data.ok) throw new Error(data.error || '加载失败');
+    lastData = data;
+    render();
+  } catch (e) {
+    app.innerHTML = `<div class="empty">加载失败：${esc(e.message || e)}</div>`;
+  }
+}
+
+// Preserve token on Inspector settings link
+(function() {
+  const tok = new URLSearchParams(location.search).get('token');
+  if (tok) document.getElementById('inspectorLink').href = `/ui-plugin/agy-powertools/inspector/?token=${encodeURIComponent(tok)}`;
+})();
+
+document.getElementById('navTabs').addEventListener('click', e => {
+  const btn = e.target.closest('.tab');
+  if (!btn) return;
+  currentTab = btn.dataset.tab;
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
+  render();
+});
+document.getElementById('rangePills').addEventListener('click', e => {
+  const btn = e.target.closest('.btn-chip');
+  if (!btn) return;
+  currentPreset = btn.dataset.preset;
+  document.querySelectorAll('#rangePills .btn-chip').forEach(b => b.classList.toggle('active', b === btn));
+  loadData(false);
+});
+
+loadData(false);
+</script>
+</body>
+</html>

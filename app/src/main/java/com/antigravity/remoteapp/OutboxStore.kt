@@ -28,8 +28,14 @@ object OutboxStore {
     private const val MAX_ITEMS = 50
     private val lock = Any()
 
-    private fun storeFile(context: Context): File =
-        File(context.applicationContext.filesDir, FILE_NAME)
+    private fun storeFile(context: Context, accountId: String = AccountRegistry.activeAccountId(context)): File =
+        if (accountId == AccountRegistry.DEFAULT_ACCOUNT_ID || accountId.isBlank()) {
+            File(context.applicationContext.filesDir, FILE_NAME)
+        } else {
+            File(context.applicationContext.filesDir, "accounts/$accountId/$FILE_NAME").also {
+                it.parentFile?.mkdirs()
+            }
+        }
 
     fun list(context: Context): List<OutboxMessage> {
         return synchronized(lock) { readLocked(context) }
@@ -63,9 +69,9 @@ object OutboxStore {
         }
     }
 
-    fun clear(context: Context) {
+    fun clear(context: Context, accountId: String = AccountRegistry.activeAccountId(context)) {
         synchronized(lock) {
-            writeLocked(context, emptyList())
+            writeLocked(context, emptyList(), accountId)
         }
     }
 
@@ -98,7 +104,7 @@ object OutboxStore {
         }
     }
 
-    private fun writeLocked(context: Context, items: List<OutboxMessage>) {
+    private fun writeLocked(context: Context, items: List<OutboxMessage>, accountId: String = AccountRegistry.activeAccountId(context)) {
         val arr = JSONArray()
         for (m in items) {
             arr.put(JSONObject().apply {
@@ -109,7 +115,7 @@ object OutboxStore {
                 put("createdAt", m.createdAt)
             })
         }
-        val file = storeFile(context)
+        val file = storeFile(context, accountId)
         val atomic = AtomicFile(file)
         val stream = atomic.startWrite()
         try {

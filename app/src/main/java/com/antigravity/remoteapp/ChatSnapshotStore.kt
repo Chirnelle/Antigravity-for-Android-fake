@@ -26,11 +26,15 @@ object ChatSnapshotStore {
     private const val DIR_NAME = "snapshots"
     private const val FILE_NAME = "last_session.json"
     private const val MAX_FILE_BYTES = 16 * 1024 * 1024
-    private const val MAX_MESSAGES = 600
+    private const val MAX_MESSAGES = 5000
     private val lock = Any()
 
-    private fun snapshotsRoot(context: Context): File =
-        File(context.applicationContext.filesDir, DIR_NAME)
+    private fun snapshotsRoot(context: Context, accountId: String = AccountRegistry.activeAccountId(context)): File =
+        if (accountId == AccountRegistry.DEFAULT_ACCOUNT_ID || accountId.isBlank()) {
+            File(context.applicationContext.filesDir, DIR_NAME)
+        } else {
+            File(context.applicationContext.filesDir, "accounts/$accountId/$DIR_NAME")
+        }
 
     private fun snapshotFile(context: Context): File =
         File(snapshotsRoot(context), FILE_NAME)
@@ -42,16 +46,19 @@ object ChatSnapshotStore {
         }
     }
 
-    private fun perConvFile(context: Context, conversationId: String): File? {
+    private fun perConvFile(context: Context, conversationId: String, accountId: String = AccountRegistry.activeAccountId(context)): File? {
         val key = sanitizeConvKey(conversationId)
         if (key.isEmpty()) return null
-        return File(snapshotsRoot(context), "conv_$key.json")
+        return File(snapshotsRoot(context, accountId), "conv_$key.json")
     }
 
     fun saveJson(context: Context, json: String?): Boolean {
         if (json.isNullOrBlank() || json.length > MAX_FILE_BYTES * 2) return false
-        val parsed = parsePayload(json) ?: return false
-        if (!QrPayloadParser.isOfficialUrl(parsed.url)) return false
+        val incoming = parsePayload(json) ?: return false
+        if (!QrPayloadParser.isOfficialUrl(incoming.url)) return false
+        // Never let a partial snapshot (e.g. a 30-message remote preview) overwrite a longer
+        // cached history: merge the incoming tail onto the cached transcript.
+        val parsed = mergeWithCached(context, incoming)
         val out = JSONObject().apply {
             put("url", parsed.url)
             put("conversationId", parsed.conversationId)
@@ -83,6 +90,21 @@ object ChatSnapshotStore {
         }
     }
 
+    private fun mergeWithCached(context: Context, incoming: ChatSnapshot): ChatSnapshot {
+        val cached = try {
+            loadForConversation(context, incoming.conversationId)
+        } catch (_: Exception) {
+            null
+        } ?: return incoming
+        val plan = TranscriptMerge.plan(
+            cached.messages.map { TranscriptMerge.key(it.role, it.text) },
+            incoming.messages.map { TranscriptMerge.key(it.role, it.text) }
+        )
+        val merged = cached.messages.take(plan.keepExisting) +
+            if (plan.appendIncoming) incoming.messages else emptyList()
+        return incoming.copy(messages = merged.takeLast(MAX_MESSAGES))
+    }
+
     private fun writeAtomic(file: File, bytes: ByteArray) {
         val atomic = AtomicFile(file)
         val stream = atomic.startWrite()
@@ -96,7 +118,18 @@ object ChatSnapshotStore {
     }
 
     fun loadForConversation(context: Context, conversationId: String): ChatSnapshot? {
-        val convFile = perConvFile(context, conversationId) ?: return null
+        val activeId = AccountRegistry.activeAccountId(context)
+        readSnapshotFile(perConvFile(context, conversationId, activeId))?.let { return it }
+        // Shared-PC fallback: load cached snapshot from another logged-in account without switching profiles.
+        for (slot in AccountRegistry.list(context)) {
+            if (slot.id == activeId) continue
+            readSnapshotFile(perConvFile(context, conversationId, slot.id))?.let { return it }
+        }
+        return null
+    }
+
+    private fun readSnapshotFile(convFile: File?): ChatSnapshot? {
+        if (convFile == null) return null
         return try {
             val bytes = synchronized(lock) {
                 if (!convFile.exists() || convFile.length() > MAX_FILE_BYTES) return null

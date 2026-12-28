@@ -85,6 +85,8 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         fun onInterruptQueued(id: String) {}
         fun onRemoveQueued(id: String) {}
         fun onClearAttachments() {}
+        /** Ask the page what the official / or @ menu lists for this token (see shell_ui.js composerMenuQuery). */
+        fun onComposerMenuQuery(requestId: String, trigger: String, category: String, query: String) {}
     }
 
     interface MaskActionListener {
@@ -110,11 +112,13 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
     private class PillHolder(
         val pill: LinearLayout,
         val icon: ImageView,
-        val label: TextView
+        val label: TextView,
+        val chevron: ImageView
     )
 
     private val scrollHost: FrameLayout
     private val pullScroll: PullAtTopScrollView
+    private val cachedBitmapView: ImageView
     private val pullRing: PullLoadRingView
     private val messagesContainer: LinearLayout
     private val composerDock: LinearLayout
@@ -189,13 +193,66 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
     var silentLoading = false
         private set
 
+    private var networkOffline = false
+
+    fun setNetworkOffline(offline: Boolean) {
+        networkOffline = offline
+        if (offline) {
+            showSilentStatus("网络已断开，正在等待恢复 · 点此立即重试")
+        } else if (!silentLoading) {
+            hideSilentStatus()
+        }
+    }
+
     fun beginSilentLoading() {
         silentLoading = true
+        if (!networkOffline) hideSilentStatus()
         if (webLoadingMask.visibility == View.VISIBLE) resetWebLoadingMask()
     }
 
     fun endSilentLoading() {
         silentLoading = false
+        if (!networkOffline) hideSilentStatus()
+    }
+
+    /** Live page is ready: leave silent mode and swap the cached copy away. */
+    fun onLivePageReady() {
+        silentLoading = false
+        if (!networkOffline) hideSilentStatus()
+        if (webMessageMode && nativeCacheVisible) hideNativeCacheOverlay(animated = false)
+    }
+
+    private fun showSilentStatus(text: String) {
+        silentStatusBanner.text = text
+        if (silentStatusBanner.visibility != View.VISIBLE) {
+            silentStatusBanner.animate().cancel()
+            silentStatusBanner.alpha = 0f
+            silentStatusBanner.visibility = View.VISIBLE
+            silentStatusBanner.animate().alpha(1f).setDuration(160L).start()
+        }
+    }
+
+    private fun hideSilentStatus() {
+        if (silentStatusBanner.visibility == View.GONE) return
+        silentStatusBanner.animate().cancel()
+        silentStatusBanner.visibility = View.GONE
+    }
+
+    fun hasNativeCacheVisible(): Boolean = nativeCacheVisible
+
+    fun isSilentStatusVisible(): Boolean = silentStatusBanner.visibility == View.VISIBLE
+
+    /** Keeps the active cache cover above the freshly mounted WebView without using elevation shadows. */
+    fun bringCacheOverlayToFront() {
+        if (!nativeCacheVisible) return
+        if (cachedBitmapView.visibility == View.VISIBLE) {
+            scrollHost.bringChildToFront(cachedBitmapView)
+        } else if (pullScroll.visibility == View.VISIBLE) {
+            scrollHost.bringChildToFront(pullScroll)
+        }
+        if (silentStatusBanner.visibility == View.VISIBLE) {
+            scrollHost.bringChildToFront(silentStatusBanner)
+        }
     }
     private var nativeNewChatVisible = false
     private var attachedCount = 0
@@ -209,6 +266,8 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
     private val webLoadingWelcomeGreeting: TextView
     private val webLoadingStatusText: TextView
     private val webLoadingActions: LinearLayout
+    /** Slim top status shown instead of the full-screen mask while a cached copy stays readable. */
+    private val silentStatusBanner: TextView
     private val webLoadingRetryBtn: TextView
     private val webLoadingResetBtn: TextView
     private val webLoadingBackBtn: TextView
@@ -232,6 +291,8 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
     private var selectedProjectLabel = "Select project"
     private var selectedBranch = "main"
     private var userPickedMachine = false
+    /** Computer chosen in the conversation-list pill ("" = no preference, "Remote" = cloud). */
+    private var preferredMachineLabel = ""
     private var userPickedProject = false
     private var userPickedBranch = false
     private var branchLockMain = true
@@ -275,42 +336,37 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         return true
     }
 
-    /** Pastel animated rainbow bloom at the very top while the agent is running. */
     override fun dispatchDraw(canvas: Canvas) {
-        if (working && width > 0 && height > 0) {
-            drawRunningRainbow(canvas)
-            if (isAttachedToWindow) postInvalidateOnAnimation()
-        }
         super.dispatchDraw(canvas)
     }
 
-    private fun drawRunningRainbow(canvas: Canvas) {
-        val bandH = dp(124f).toFloat().coerceAtMost(height * 0.27f)
-        if (bandH <= 1f) return
-        val phase = ((SystemClock.uptimeMillis() % 5600L) / 5600f) * 360f
-        val stops = 8
-        val colors = IntArray(stops + 1)
-        val positions = FloatArray(stops + 1)
-        for (i in 0..stops) {
-            val hue = (phase + i * (360f / stops)) % 360f
-            val rgb = Color.HSVToColor(floatArrayOf(hue, 0.34f, 1f))
-            val edge = if (i == 0 || i == stops) 0f else 1f
-            colors[i] = Color.argb((0.86f * edge * 255f).toInt(), Color.red(rgb), Color.green(rgb), Color.blue(rgb))
-            positions[i] = i / stops.toFloat()
+    /** Cold-start 2-stage reveal: gray icon + greeting in 200ms, top bar + composer shell in 500ms. */
+    fun playColdStartReveal(topBar: View?) {
+        newChatWelcomeOverlay.animate().cancel()
+        newChatWelcomeOverlay.alpha = 0f
+        newChatWelcomeOverlay.animate()
+            .alpha(1f)
+            .setDuration(200L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
+        composerDock.animate().cancel()
+        composerDock.alpha = 0f
+        composerDock.animate()
+            .alpha(1f)
+            .setDuration(500L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
+        topBar?.let { bar ->
+            bar.animate().cancel()
+            bar.alpha = 0f
+            bar.animate()
+                .alpha(1f)
+                .setDuration(500L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
         }
-        rainbowPaint.shader = LinearGradient(
-            0f, 0f, width.toFloat(), 0f, colors, positions, Shader.TileMode.CLAMP
-        )
-        val bands = 24
-        val step = bandH / bands
-        for (b in 0 until bands) {
-            val f = 1f - (b + 0.65f) / bands
-            val alpha = (f * f * 0.52f * 255f).toInt().coerceIn(0, 255)
-            rainbowPaint.alpha = alpha
-            canvas.drawRect(0f, b * step, width.toFloat(), (b + 1) * step + 0.8f, rainbowPaint)
-        }
-        rainbowPaint.alpha = 255
-        rainbowPaint.shader = null
     }
 
     init {
@@ -356,6 +412,20 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             )
         }
         pullScroll.addView(messagesContainer)
+        cachedBitmapView = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.MATRIX
+            setBackgroundColor(ConvStyle.WHITE)
+            elevation = 0f
+            outlineProvider = null
+            isClickable = true
+            isFocusable = true
+            setOnTouchListener { _, _ -> true }
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
         pullRing = PullLoadRingView(context)
         scrollHost = FrameLayout(context).apply {
             clipChildren = false
@@ -363,6 +433,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             setBackgroundColor(ConvStyle.WHITE)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             addView(pullScroll)
+            addView(cachedBitmapView)
             addView(pullRing)
         }
 
@@ -373,6 +444,8 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         webLoadingGlow = LoadingGlowView(context).apply {
             layoutParams = FrameLayout.LayoutParams(dp(320f), dp(320f), Gravity.CENTER)
             translationY = dp(-36f).toFloat()
+            // Loading screen is icon + white mask only (blue glow removed per user request).
+            visibility = View.GONE
         }
         webLoadingIcon = ImageView(context).apply {
             setImageResource(R.drawable.ag_logo_gray)
@@ -458,6 +531,33 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             webLoadingMask,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
+        silentStatusBanner = TextView(context).apply {
+            applyConvType(13f, 0xFF1F1F1F.toInt(), ConvStyle.medium(context))
+            setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18f).toFloat()
+                setColor(0xFFF1F3F4.toInt())
+            }
+            // Above the cached cover and the WebView, below the full-screen mask (80dp).
+            elevation = dp(6f).toFloat()
+            maxLines = 2
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener { maskActionListener?.onMaskRetry() }
+        }
+        scrollHost.addView(
+            silentStatusBanner,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = dp(10f)
+                leftMargin = dp(24f)
+                rightMargin = dp(24f)
+            }
+        )
 
         // Preloaded new-chat welcome matching the official #ag-shell-welcome geometry:
         // fixed top 0, bottom gap 136dp + 12dp bottom padding, 24dp side/top padding.
@@ -507,7 +607,9 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
         projectPill = buildSelectorPill(R.drawable.ic_folder, "Select project") { showProjectMenu() }
-        projectPill.pill.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        projectPill.pill.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(4f) }
         branchPill = buildSelectorPill(R.drawable.ic_branch, "main") { showBranchMenu() }
         branchPill.pill.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -540,6 +642,8 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             radiusPx = dp(28f).toFloat()
             isClickable = false
             isFocusable = false
+            // Superseded by ComposerGlowView's unified narrowing top-shadow + blue-glow transition.
+            visibility = View.GONE
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         composerGlow = ComposerGlowView(context).apply {
@@ -691,7 +795,10 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             }
         }
         composerCard.addView(editor)
-        suggestions = ComposerSuggestionController(context, editor).also { it.attach() }
+        suggestions = ComposerSuggestionController(context, editor).also {
+            it.attach()
+            it.onLiveQuery = { id, trigger, category, query -> listener?.onComposerMenuQuery(id, trigger, category, query) }
+        }
         editor.setOnKeyListener { _, keyCode, event ->
             val editable = editor.text
             if (event.action == android.view.KeyEvent.ACTION_DOWN &&
@@ -842,10 +949,49 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         refreshComposerState()
     }
 
+    /** The pill's computer becomes the default location of new chats until the user picks another. */
+    fun setPreferredMachine(label: String) {
+        preferredMachineLabel = label.trim()
+        if (!userPickedMachine) {
+            applyPreferredMachine()
+            updateSelectorUi()
+        }
+    }
+
+    private fun applyPreferredMachine() {
+        val n = preferredMachineLabel
+        if (n.isEmpty() || n.equals("Remote", true)) {
+            selectedMachineId = "remote"
+            selectedMachineLabel = "Remote"
+            selectedMachineKind = "remote"
+        } else {
+            selectedMachineId = "machine:$n"
+            selectedMachineLabel = n
+            selectedMachineKind = "machine"
+            if (machineOptions.none { it.label.equals(n, true) }) machineOptions.add(Option("machine:$n", n, "", "machine"))
+        }
+    }
+
+    /** What the native location picker shows; new-chat sends carry it so the page can match it. */
+    fun machineSelectionJson(): JSONObject? {
+        if (selectedMachineKind == "ssh") return null
+        return JSONObject()
+            .put("id", selectedMachineId)
+            .put("label", selectedMachineLabel)
+            .put("kind", selectedMachineKind)
+    }
+
+    fun onComposerMenuResult(json: String) {
+        suggestions?.onLiveResult(json)
+    }
+
+    fun currentProjectLabels(): List<String> =
+        projectOptions.map { it.label.trim() }
+            .filter { it.isNotEmpty() && !it.equals("No Project", true) && !it.equals("Select project", true) }
+            .distinct()
+
     private fun resetSelectorDefaults() {
-        selectedMachineId = "remote"
-        selectedMachineLabel = "Remote"
-        selectedMachineKind = "remote"
+        applyPreferredMachine()
         selectedProjectId = ""
         selectedProjectLabel = "Select project"
         selectedBranch = "main"
@@ -878,20 +1024,23 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             text = labelText
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            maxWidth = dp(148f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         val chevron = ImageView(context).apply {
-            setImageResource(R.drawable.ic_chevron_right)
+            setImageResource(R.drawable.ic_chevron_down_obtuse)
             setColorFilter(ConvStyle.MUTED)
-            rotation = 90f
-            layoutParams = LinearLayout.LayoutParams(dp(12f), dp(12f)).apply {
-                marginStart = dp(2f)
+            rotation = 0f
+            layoutParams = LinearLayout.LayoutParams(dp(13f), dp(13f)).apply {
+                marginStart = dp(3f)
             }
         }
         pill.addView(icon)
         pill.addView(label)
         pill.addView(chevron)
-        return PillHolder(pill, icon, label)
+        return PillHolder(pill, icon, label, chevron)
     }
 
     private fun updateSelectorUi() {
@@ -940,8 +1089,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
                 isFocusable = true
                 background = cvgRippleBg(context, Color.TRANSPARENT, 0f, 0x1A000000)
                 setOnClickListener {
-                    menuDialogRef?.dismiss()
-                    menuDialogRef = null
+                    dismissSelectorMenus()
                     onClick.invoke()
                 }
             }
@@ -997,8 +1145,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
                 }
                 contentDescription = "Project settings"
                 setOnClickListener {
-                    menuDialogRef?.dismiss()
-                    menuDialogRef = null
+                    dismissSelectorMenus()
                     onGearClick?.invoke()
                 }
             }
@@ -1044,16 +1191,87 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         setPadding(0, dp(6f), 0, dp(6f))
     }
 
-    private fun showMenu(content: View) {
+    private var activeSelectorPopup: android.widget.PopupWindow? = null
+
+    private fun dismissSelectorMenus() {
+        activeSelectorPopup?.dismiss()
+        activeSelectorPopup = null
+        menuDialogRef?.dismiss()
         menuDialogRef = null
-        menuDialogRef = ShellDialog.showCustom(
-            context = context,
-            palette = ShellPalette.of(false),
-            title = null,
-            content = content,
-            positiveLabel = null,
-            negativeLabel = null
+    }
+
+    private fun showMenu(content: View, anchor: PillHolder? = null) {
+        dismissSelectorMenus()
+        if (anchor == null || !anchor.pill.isAttachedToWindow) {
+            menuDialogRef = ShellDialog.showCustom(
+                context = context,
+                palette = ShellPalette.of(false),
+                title = null,
+                content = content,
+                positiveLabel = null,
+                negativeLabel = null
+            )
+            return
+        }
+        val dm = resources.displayMetrics
+        val maxW = (dm.widthPixels - dp(24f)).coerceAtMost(dp(312f))
+        val maxH = (dm.heightPixels * 0.52f).toInt().coerceAtLeast(dp(180f))
+        val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(content)
+        }
+        val card = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(20f).toFloat()
+                setColor(ConvStyle.WHITE)
+                setStroke(dp(1f), 0xFFE6EAF0.toInt())
+            }
+            elevation = dp(6f).toFloat()
+            clipToOutline = true
+            addView(scroll, FrameLayout.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST)
         )
+        val popupW = card.measuredWidth.coerceAtLeast(dp(240f))
+        val popupH = card.measuredHeight.coerceAtMost(maxH)
+
+        val popup = android.widget.PopupWindow(card, popupW, popupH, true).apply {
+            isOutsideTouchable = true
+            isFocusable = true
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            elevation = dp(6f).toFloat()
+        }
+        activeSelectorPopup = popup
+        anchor.chevron.animate().cancel()
+        anchor.chevron.animate().rotation(180f).setDuration(160L).start()
+        popup.setOnDismissListener {
+            if (activeSelectorPopup === popup) activeSelectorPopup = null
+            anchor.chevron.animate().cancel()
+            anchor.chevron.animate().rotation(0f).setDuration(160L).start()
+        }
+
+        val loc = IntArray(2)
+        anchor.pill.getLocationOnScreen(loc)
+        val margin = dp(12f)
+        val x = loc[0].coerceIn(margin, (dm.widthPixels - popupW - margin).coerceAtLeast(margin))
+        val y = (loc[1] - popupH - dp(6f)).coerceAtLeast(dp(48f))
+
+        card.pivotY = popupH.toFloat()
+        card.scaleY = 0.78f
+        card.translationY = dp(12f).toFloat()
+        card.alpha = 0f
+        popup.showAtLocation(anchor.pill, Gravity.NO_GRAVITY, x, y)
+        card.animate()
+            .scaleY(1f)
+            .translationY(0f)
+            .alpha(1f)
+            .setDuration(180L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
     }
 
     private fun showMachineMenu() {
@@ -1093,7 +1311,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
                 onClick = { showSshMenu() }
             )
         )
-        showMenu(list)
+        showMenu(list, machinePill)
     }
 
     private fun showSshMenu() {
@@ -1120,7 +1338,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
                 )
             }
         }
-        showMenu(list)
+        showMenu(list, machinePill)
     }
 
     private fun applyMachineSelection(opt: Option) {
@@ -1177,7 +1395,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
                 onClick = { applyProjectSelection(Option("", "No Project", kind = "none")) }
             )
         )
-        showMenu(list)
+        showMenu(list, projectPill)
     }
 
     private fun applyProjectSelection(opt: Option) {
@@ -1382,16 +1600,34 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
     ) {
         if (phase == WebLoadingPhase.READY) {
             silentLoading = false
+            if (!networkOffline) hideSilentStatus()
             hideWebLoadingMask(true)
+            if (webMessageMode && nativeCacheVisible) hideNativeCacheOverlay(animated = false)
             return
         }
         if (silentLoading) {
-            // Cached content is on screen: keep loading invisible. Only a hard failure
-            // (needs user action) drops silent mode and surfaces the mask.
-            val hard = phase == WebLoadingPhase.ERROR_RECOVERABLE ||
-                phase == WebLoadingPhase.BLOCKED || phase == WebLoadingPhase.SIGNED_OUT
-            if (!hard) return
-            silentLoading = false
+            // Cached content stays on screen. Slow / failed loads only show a slim status line
+            // (tap = retry) while auto-recovery keeps going; only states that need the user
+            // (blocked / signed out) drop silent mode and surface the full-screen mask.
+            when (phase) {
+                WebLoadingPhase.BLOCKED, WebLoadingPhase.SIGNED_OUT -> {
+                    silentLoading = false
+                    hideSilentStatus()
+                }
+                WebLoadingPhase.RETRYING -> {
+                    showSilentStatus(statusText.ifBlank { "连接中断，正在重试…" })
+                    return
+                }
+                WebLoadingPhase.SOFT_TIMEOUT -> {
+                    showSilentStatus("正在连接服务…")
+                    return
+                }
+                WebLoadingPhase.ERROR_RECOVERABLE -> {
+                    showSilentStatus("暂时连不上服务，正在自动重试 · 点此立即重试")
+                    return
+                }
+                else -> return
+            }
         }
         if (webLoadingMask.visibility != View.VISIBLE) {
             showWebLoadingMask(false)
@@ -1469,7 +1705,6 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
 
     private fun startWebLoadingIdle() {
         webLoadingIdleAnimator?.cancel()
-        webLoadingGlow.startWave()
         val animator = ValueAnimator.ofFloat(0f, (Math.PI * 2.0).toFloat())
         animator.duration = 1800L
         animator.repeatCount = ValueAnimator.INFINITE
@@ -1599,6 +1834,10 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
     fun setWebMessageMode(enabled: Boolean) {
         webMessageMode = enabled
         nativeCacheVisible = false
+        silentLoading = false
+        if (!networkOffline) hideSilentStatus()
+        cachedBitmapView.visibility = View.GONE
+        cachedBitmapView.setImageDrawable(null)
         hideNativeNewChatWelcome()
         setBackgroundColor(ConvStyle.WHITE)
         scrollHost.setBackgroundColor(ConvStyle.WHITE)
@@ -1614,9 +1853,11 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             pullRing.resetRing()
             pullRing.visibility = View.GONE
             pullScroll.visibility = View.GONE
+            pullScroll.background = null
             messagesContainer.removeAllViews()
             welcomeGreeting = null
         } else {
+            pullScroll.background = null
             pullScroll.visibility = View.VISIBLE
             pullRing.visibility = View.GONE
             resetWebLoadingMask()
@@ -1651,6 +1892,12 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
     fun prepareForTarget(mode: String, conversationId: String?) {
         suggestions?.dismiss()
         nativeCacheVisible = false
+        silentLoading = false
+        if (!networkOffline) hideSilentStatus()
+        cachedBitmapView.visibility = View.GONE
+        cachedBitmapView.setImageDrawable(null)
+        pullScroll.animate().cancel()
+        pullScroll.alpha = 1f
         hideNativeNewChatWelcome()
         val normalizedMode = if (mode == "conversation") "conversation" else "newchat"
         val targetId = conversationId.orEmpty().trim()
@@ -1792,9 +2039,34 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         refreshComposerState()
     }
 
+    /** Applies only header/composer metadata from a cached snapshot without rendering native pullScroll. */
+    fun applyCachedMetaOnly(raw: String) {
+        if (raw.isBlank()) return
+        runCatching { applySnapshotMeta(JSONObject(raw)) }
+    }
+
+    /** Shows a pixel-exact cached WebView screenshot while the live page loads behind it. */
+    fun showCachedBitmap(bitmap: android.graphics.Bitmap, metaJson: String? = null) {
+        if (!metaJson.isNullOrBlank()) {
+            runCatching { applySnapshotMeta(JSONObject(metaJson)) }
+        }
+        hideNativeNewChatWelcome()
+        nativeCacheVisible = true
+        pullScroll.animate().cancel()
+        pullScroll.visibility = View.GONE
+        pullScroll.background = null
+        pullScroll.elevation = 0f
+        cachedBitmapView.setImageBitmap(bitmap)
+        cachedBitmapView.visibility = View.VISIBLE
+        scrollHost.bringChildToFront(cachedBitmapView)
+        scrollHost.bringChildToFront(silentStatusBanner)
+    }
+
     /** Displays the cached snapshot immediately (last turn first), then prepends up to 3 turns. */
     fun showCachedSnapshot(raw: String) {
         if (raw.isBlank()) return
+        cachedBitmapView.visibility = View.GONE
+        cachedBitmapView.setImageDrawable(null)
         val obj = try {
             JSONObject(raw)
         } catch (_: Exception) {
@@ -1820,8 +2092,16 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         hideNativeNewChatWelcome()
         if (webMessageMode) {
             nativeCacheVisible = true
+            pullScroll.animate().cancel()
+            pullScroll.alpha = 1f
+            // Opaque cover: the live WebView is mounted right below in scrollHost and may still
+            // show the previous conversation or another official page while it navigates.
+            pullScroll.setBackgroundColor(ConvStyle.WHITE)
+            pullScroll.elevation = 0f
+            pullScroll.outlineProvider = null
             pullScroll.visibility = View.VISIBLE
             scrollHost.bringChildToFront(pullScroll)
+            scrollHost.bringChildToFront(silentStatusBanner)
         }
         renderSnapshot(obj, scrollToBottom = true, allowInWebMessageMode = webMessageMode)
         if (!webMessageMode && totalTurns > 1) {
@@ -1830,40 +2110,34 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         }
     }
 
-    private fun hideNativeCacheOverlay(animated: Boolean = true) {
+    private fun hideNativeCacheOverlay(animated: Boolean = false) {
         if (!nativeCacheVisible) return
         nativeCacheVisible = false
-        silentLoading = false
         if (nativeNewChatVisible) return
         pullScroll.animate().cancel()
-        val finish = {
-            if (!nativeCacheVisible && !nativeNewChatVisible) {
-                pullScroll.visibility = View.GONE
-                pullScroll.alpha = 1f
-                messagesContainer.removeAllViews()
-                welcomeGreeting = null
-            }
+        // Instant opaque-to-gone cut: cross-fading native cached text over the live WebView
+        // produces a transient double-text ghosting effect when font metrics or offsets differ.
+        if (!nativeCacheVisible && !nativeNewChatVisible) {
+            cachedBitmapView.visibility = View.GONE
+            cachedBitmapView.setImageDrawable(null)
+            pullScroll.visibility = View.GONE
+            pullScroll.alpha = 1f
+            pullScroll.background = null
+            pullScroll.elevation = 0f
+            messagesContainer.removeAllViews()
+            welcomeGreeting = null
         }
-        if (!animated || pullScroll.visibility != View.VISIBLE) {
-            finish()
-            return
-        }
-        // Cross-fade cached copy into the live page (both anchored at the latest turn) so the
-        // swap never jumps the reader's position.
-        pullScroll.animate()
-            .alpha(0f)
-            .setDuration(180L)
-            .setInterpolator(DecelerateInterpolator())
-            .withEndAction { finish() }
-            .start()
     }
 
     /** Immediately shows the preloaded welcome overlay (logo + greeting) aligned with the official new-chat page. */
     private fun showNativeNewChatWelcome() {
         nativeNewChatVisible = true
         nativeCacheVisible = false
+        cachedBitmapView.visibility = View.GONE
+        cachedBitmapView.setImageDrawable(null)
         pullScroll.allowPull = false
         pullScroll.visibility = View.GONE
+        pullScroll.elevation = 0f
         messagesContainer.removeAllViews()
         welcomeGreeting = null
         newChatWelcomeGreeting.text = greetingText()
@@ -1932,7 +2206,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         }
     }
 
-    fun onSendResult(id: String, ok: Boolean) {
+    fun onSendResult(id: String, ok: Boolean, reason: String = "") {
         if (id != pendingSendId) return
         pendingSendId = null
         sending = false
@@ -1963,7 +2237,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             if (wasEdit && editingOrdinal >= 0) {
                 editingBanner.visibility = View.VISIBLE
             }
-            Toast.makeText(context, "Failed to send message. Draft restored.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, sendFailureMessage(reason), Toast.LENGTH_LONG).show()
         }
         refreshComposerState()
         if (ok) {
@@ -2013,7 +2287,6 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         if (sel.optString("machineKind", "").equals("this", true) && reportedThis.isNotEmpty() && !reportedThis.equals("This Computer", true)) localDeviceName = reportedThis
         val newMachines = ArrayList<Option>()
         newMachines.add(Option("remote", "Remote", "Runs in a cloud environment", "remote"))
-        newMachines.add(Option("this", localDeviceName.ifBlank { "This Computer" }, "Runs on this machine", "this"))
         val machinesArr = sel.optJSONArray("machines")
         if (machinesArr != null) {
             for (i in 0 until machinesArr.length()) {
@@ -2050,6 +2323,11 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
                 }
             }
         }
+        // The official lobby lists Remote + one entry per computer; a synthetic "This Computer"
+        // is only offered when the page reported no computer at all.
+        if (newMachines.size == 1) {
+            newMachines.add(Option("this", localDeviceName.ifBlank { "This Computer" }, "Runs on this machine", "this"))
+        }
         if (newMachines != machineOptions) {
             machineOptions.clear()
             machineOptions.addAll(newMachines)
@@ -2066,12 +2344,9 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         }
 
         if (!userPickedMachine) {
-            if (selectedMachineId != "remote" || selectedMachineLabel != "Remote" || selectedMachineKind != "remote") {
-                selectedMachineId = "remote"
-                selectedMachineLabel = "Remote"
-                selectedMachineKind = "remote"
-                changed = true
-            }
+            val before = Triple(selectedMachineId, selectedMachineLabel, selectedMachineKind)
+            applyPreferredMachine()
+            if (Triple(selectedMachineId, selectedMachineLabel, selectedMachineKind) != before) changed = true
         } else {
             val known = newMachines + newSsh
             if (known.none { it.id == selectedMachineId || (it.label == selectedMachineLabel && it.label.isNotBlank()) }) {
@@ -2283,7 +2558,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         if (raw == lastSnapshotRaw) return
         val wasCached = lastSnapshotObj?.optBoolean("cached", false) == true
         val liveAfterCache = wasCached && !obj.optBoolean("cached", false)
-        if (webMessageMode && !obj.optBoolean("cached", false) && nativeCacheVisible) {
+        if (webMessageMode && !obj.optBoolean("cached", false) && nativeCacheVisible && !silentLoading) {
             hideNativeCacheOverlay()
         }
         lastSnapshotRaw = raw
@@ -2551,7 +2826,8 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         lastTailSignature = newTail
         lastHeadSignature = newHead
 
-        pullScroll.allowPull = expectedMode == "conversation" && mode == "conversation" &&
+        pullScroll.allowPull = !webMessageMode && !silentLoading && !nativeCacheVisible &&
+            expectedMode == "conversation" && mode == "conversation" &&
             total > 0 && !noMoreOlder
         pullScroll.loadingOlderActive = loadingOlder
 
@@ -2703,6 +2979,26 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             listener?.onSendMessageWithTokens(id, text, tokensJson)
         }
         scrollToBottomSoon()
+    }
+
+    /** Turns the page's failure reason (shell_ui.js sendConversationMessage) into a readable toast. */
+    private fun sendFailureMessage(reason: String): String {
+        val r = reason.trim()
+        fun after(prefix: String) = r.substring(prefix.length).trim()
+        return when {
+            r.startsWith("machine_unavailable:") ->
+                "Computer \u201c${after("machine_unavailable:")}\u201d isn't available for a new chat. Draft restored."
+            r.startsWith("no menu option for ") ->
+                "\u201c${after("no menu option for ")}\u201d isn't in Antigravity's list here. Draft restored."
+            r.startsWith("no menu category ") ->
+                "\u201c${after("no menu category ")}\u201d isn't in Antigravity's list here. Draft restored."
+            r.startsWith("token not applied:") ->
+                "Couldn't insert \u201c${after("token not applied:")}\u201d. Draft restored."
+            r.startsWith("not_confirmed:") -> "Not sent: ${after("not_confirmed:")}. Draft restored."
+            r == "not_confirmed" -> "Antigravity didn't confirm the message. Draft restored."
+            r == "send_button_missing" -> "Antigravity's send button didn't appear. Draft restored."
+            else -> "Failed to send message. Draft restored."
+        }
     }
 
     private fun maxBubbleWidthPx(): Int {

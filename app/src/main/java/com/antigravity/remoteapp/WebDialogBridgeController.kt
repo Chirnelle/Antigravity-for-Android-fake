@@ -3,6 +3,7 @@ package com.antigravity.remoteapp
 import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
+import android.os.SystemClock
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -32,7 +33,10 @@ data class WebDialogModel(
     val checkboxes: List<WebDialogCheckbox>,
     val options: List<WebDialogOption>,
     val hasWriteIn: Boolean,
-    val actions: List<WebDialogAction>
+    val actions: List<WebDialogAction>,
+    val canGoPrev: Boolean = false,
+    val canGoNext: Boolean = false,
+    val selectedIndex: Int = -1
 )
 
 internal object WebDialogBridgeParser {
@@ -99,7 +103,10 @@ internal object WebDialogBridgeParser {
             checkboxes = checkboxes,
             options = options,
             hasWriteIn = obj.optBoolean("hasWriteIn", false),
-            actions = actions
+            actions = actions,
+            canGoPrev = obj.optBoolean("canGoPrev", false),
+            canGoNext = obj.optBoolean("canGoNext", false),
+            selectedIndex = obj.optInt("selectedIndex", -1)
         )
     }
 
@@ -112,7 +119,10 @@ internal object WebDialogBridgeParser {
         checkboxes: List<WebDialogCheckbox> = emptyList(),
         options: List<WebDialogOption> = emptyList(),
         hasWriteIn: Boolean = false,
-        actions: List<WebDialogAction> = emptyList()
+        actions: List<WebDialogAction> = emptyList(),
+        canGoPrev: Boolean = false,
+        canGoNext: Boolean = false,
+        selectedIndex: Int = -1
     ): WebDialogModel? {
         val cleanId = id.trim()
         val cleanKind = kind.trim()
@@ -133,7 +143,10 @@ internal object WebDialogBridgeParser {
             checkboxes = cleanCheckboxes,
             options = cleanOptions,
             hasWriteIn = hasWriteIn,
-            actions = cleanActions
+            actions = cleanActions,
+            canGoPrev = canGoPrev,
+            canGoNext = canGoNext,
+            selectedIndex = selectedIndex
         )
     }
 
@@ -170,6 +183,15 @@ internal class WebDialogBridgeController(
     private var currentDialog: AlertDialog? = null
     private var currentDialogId: String = ""
     private var handledProgrammatically = false
+    private var lastDialogDismissedAtMs: Long = 0L
+    private val questionHistory = ArrayList<Pair<String, String>>()
+
+    /** True while any native web-dialog modal is open OR within [cooldownMs] after it closes. */
+    fun isStopButtonBlocked(cooldownMs: Long = 650L): Boolean {
+        if (currentDialog?.isShowing == true) return true
+        val elapsed = SystemClock.uptimeMillis() - lastDialogDismissedAtMs
+        return lastDialogDismissedAtMs > 0L && elapsed in 0L until cooldownMs
+    }
 
     fun showFromJson(rawJson: String) {
         val model = WebDialogBridgeParser.parse(rawJson) ?: return
@@ -239,17 +261,92 @@ internal class WebDialogBridgeController(
 
         var writeInEdit: EditText? = null
         if (model.kind == "ask_question") {
+            val isMultiQuestion = model.body.contains("/") || model.canGoPrev || model.canGoNext || questionHistory.isNotEmpty()
+            if (isMultiQuestion) {
+                val navBar = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val canPrev = model.canGoPrev || questionHistory.isNotEmpty()
+                val prevBtn = TextView(context).apply {
+                    text = "‹ Prev"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    typeface = ShellFonts.medium(context)
+                    setTextColor(if (canPrev) Color.parseColor("#0B57D0") else Color.parseColor("#9AA0A6"))
+                    background = shellRippleBg(
+                        if (canPrev) Color.parseColor("#E8F0FE") else Color.parseColor("#F1F3F4"),
+                        context.shellDp(10).toFloat(),
+                        palette.ripple
+                    )
+                    setPadding(context.shellDp(10), context.shellDp(5), context.shellDp(10), context.shellDp(5))
+                    isEnabled = canPrev
+                    setOnClickListener {
+                        if (canPrev) dispatchNav(model.id, "prev")
+                    }
+                }
+                navBar.addView(prevBtn)
+
+                if (canPrev) {
+                    val undoBtn = TextView(context).apply {
+                        text = "↩ Undo prev"
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        typeface = ShellFonts.medium(context)
+                        setTextColor(Color.parseColor("#B06000"))
+                        background = shellRippleBg(Color.parseColor("#FEF7E0"), context.shellDp(10).toFloat(), palette.ripple)
+                        setPadding(context.shellDp(10), context.shellDp(5), context.shellDp(10), context.shellDp(5))
+                        setOnClickListener {
+                            if (questionHistory.isNotEmpty()) questionHistory.removeAt(questionHistory.lastIndex)
+                            dispatchNav(model.id, "undo")
+                        }
+                    }
+                    navBar.addView(
+                        undoBtn,
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginStart = context.shellDp(8)
+                        }
+                    )
+                }
+
+                navBar.addView(android.view.View(context), LinearLayout.LayoutParams(0, 1, 1f))
+
+                if (model.canGoNext) {
+                    val nextBtn = TextView(context).apply {
+                        text = "Next ›"
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        typeface = ShellFonts.medium(context)
+                        setTextColor(Color.parseColor("#0B57D0"))
+                        background = shellRippleBg(Color.parseColor("#E8F0FE"), context.shellDp(10).toFloat(), palette.ripple)
+                        setPadding(context.shellDp(10), context.shellDp(5), context.shellDp(10), context.shellDp(5))
+                        setOnClickListener { dispatchNav(model.id, "next") }
+                    }
+                    navBar.addView(nextBtn)
+                }
+
+                container.addView(
+                    navBar,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = context.shellDp(10)
+                    }
+                )
+            }
+
             for (opt in model.options) {
+                val isSelected = opt.index == model.selectedIndex
                 val optRow = TextView(context).apply {
-                    text = opt.label
-                    setTextColor(palette.text)
+                    text = if (isSelected) "✓ ${opt.label}" else opt.label
+                    setTextColor(if (isSelected) Color.parseColor("#0B57D0") else palette.text)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
                     typeface = ShellFonts.medium(context)
                     setPadding(context.shellDp(14), context.shellDp(12), context.shellDp(14), context.shellDp(12))
-                    background = shellRippleBg(Color.parseColor("#F0F4F9"), context.shellDp(14).toFloat(), palette.ripple)
+                    background = shellRippleBg(
+                        if (isSelected) Color.parseColor("#E8F0FE") else Color.parseColor("#F0F4F9"),
+                        context.shellDp(14).toFloat(),
+                        palette.ripple
+                    )
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
+                        questionHistory.add(model.title to opt.label)
                         dispatchSelectOption(model.id, opt.index, "")
                     }
                 }
@@ -339,18 +436,27 @@ internal class WebDialogBridgeController(
                 {
                     val txt = writeInEdit?.text?.toString()?.trim().orEmpty()
                     if (txt.isNotEmpty()) {
+                        questionHistory.add(model.title to txt)
                         dispatchSelectOption(model.id, -1, txt)
+                    } else if (model.selectedIndex >= 0) {
+                        dispatchSelectOption(model.id, model.selectedIndex, "")
                     } else {
-                        dispatchDismiss(model.id)
+                        // Never abort/dismiss the Agent Question on accidental empty Send tap.
+                        handledProgrammatically = true
                     }
                 }
             } else null
         )
 
+        // Strict modal lock: block background interaction & accidental tap-outside cancellation.
+        dlg.setCancelable(false)
+        dlg.setCanceledOnTouchOutside(false)
+
         handledProgrammatically = false
         currentDialogId = model.id
         currentDialog = dlg
         dlg.setOnDismissListener {
+            lastDialogDismissedAtMs = SystemClock.uptimeMillis()
             val id = currentDialogId
             val wasHandled = handledProgrammatically
             if (currentDialog === dlg) {
@@ -358,6 +464,7 @@ internal class WebDialogBridgeController(
                 currentDialogId = ""
             }
             if (!wasHandled && id.isNotEmpty()) {
+                questionHistory.clear()
                 dispatchDismissJsOnly(id)
             }
         }
@@ -388,6 +495,15 @@ internal class WebDialogBridgeController(
         dismissInternal(notifyWeb = false)
         val js = "(function(){try{if(typeof window.__agWebDialogAction==='function'){" +
             "window.__agWebDialogAction(${JSONObject.quote(dialogId)}, $actionIndex, ${JSONObject.quote(checkboxStatesJson)});" +
+            "}}catch(e){}})();"
+        evalJs(js)
+    }
+
+    private fun dispatchNav(dialogId: String, direction: String) {
+        handledProgrammatically = true
+        dismissInternal(notifyWeb = false)
+        val js = "(function(){try{if(typeof window.__agWebDialogNav==='function'){" +
+            "window.__agWebDialogNav(${JSONObject.quote(dialogId)}, ${JSONObject.quote(direction)});" +
             "}}catch(e){}})();"
         evalJs(js)
     }

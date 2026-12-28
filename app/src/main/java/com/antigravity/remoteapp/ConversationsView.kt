@@ -56,7 +56,8 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         val running: Boolean = false,
         val deviceKey: String = ConversationDeviceParser.KEY_REMOTE,
         val deviceLabel: String = ConversationDeviceParser.LABEL_REMOTE,
-        val cleanPreview: String = preview
+        val cleanPreview: String = preview,
+        val accountLabel: String = ""
     )
 
     var palette: ShellPalette = ShellPalette.of(false)
@@ -68,11 +69,34 @@ class ConversationsView(context: Context) : FrameLayout(context) {
     var onConversationSelected: ((ConversationItem) -> Unit)? = null
     var onNewChatRequested: (() -> Unit)? = null
     var onTerminalRequested: (() -> Unit)? = null
+    var onUiPluginSelected: ((NativePluginsView.UiPluginEntry) -> Unit)? = null
     var onLoadMoreRequested: (() -> Unit)? = null
     var onConversationAction: ((ConversationItem, String, String?) -> Unit)? = null
     var onPullAuraChanged: ((Float, Float) -> Unit)? = null
     var onProfileClick: (() -> Unit)? = null
     var onAvatarPreload: (() -> Unit)? = null
+    /** User picked another computer (official instance id) from the pill menu. */
+    var onInstanceSelected: ((String) -> Unit)? = null
+    /** Any pick in the pill menu: "" = All devices, "Remote", or a computer's full name. */
+    var onComputerChosen: ((String) -> Unit)? = null
+
+    data class RemoteInstance(val id: String, val name: String, val online: Boolean)
+    private var remoteInstances: List<RemoteInstance> = emptyList()
+    private var currentInstanceId: String = ""
+
+    /** Computers from the official ListInstances poll; [current] = instance id in the page URL. */
+    fun setInstances(list: List<RemoteInstance>, current: String) {
+        remoteInstances = list
+        // The lobby URL (/remote) names no computer: keep the one picked in the pill.
+        if (current.isNotBlank()) currentInstanceId = current
+    }
+
+    /** The official page moved to another computer; keep the known list until the next poll. */
+    fun setCurrentInstance(id: String) {
+        currentInstanceId = id
+    }
+
+    fun instanceName(id: String): String = remoteInstances.firstOrNull { it.id == id }?.name.orEmpty()
 
     private val topHeaderRow = LinearLayout(context)
     private val deviceFilterPill = LinearLayout(context)
@@ -86,6 +110,9 @@ class ConversationsView(context: Context) : FrameLayout(context) {
     private val profileAvatarImageHigh = ImageView(context)
     private val profileAvatarHighLayer = AvatarCrossfadeLayer(profileAvatarImageHigh)
     private val searchAndTerminalRow = LinearLayout(context)
+    private val connectionBanner = DashedWordTextView(context)
+    private val uiPluginsStripScroll = android.widget.HorizontalScrollView(context)
+    private val uiPluginsStripRow = LinearLayout(context)
     private val searchBox = LinearLayout(context)
     private val searchIcon: ImageView = context.shellIcon(R.drawable.ic_search, palette.textSecondary, 21)
     private val searchInput = EditText(context)
@@ -105,7 +132,7 @@ class ConversationsView(context: Context) : FrameLayout(context) {
     // Fog geometry: fade zone sits above the FAB so the FAB rests on solid page background.
     private val fabBottomMarginPx get() = context.shellDp(12)
     private val fabHeightPx get() = context.shellDp(76)
-    private val fogFadePx get() = context.shellDp(96)
+    private val fogFadePx get() = context.shellDp(248)
     private val fogTotalHeightPx get() = bottomContentInsetPx + fabBottomMarginPx + fabHeightPx + fogFadePx
     private val listBottomPaddingPx get() = fogTotalHeightPx + context.shellDp(8)
 
@@ -432,7 +459,7 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                                 .setDuration(200L)
                                 .setInterpolator(DecelerateInterpolator())
                                 .start()
-                            updatePullAura(loadingHoldPx, 0.85f)
+                            updatePullAura(loadingHoldPx, 0.98f)
                             requestLoadMore()
                         } else if (!loadMorePending) {
                             finishLoadMoreAnimation()
@@ -465,6 +492,7 @@ class ConversationsView(context: Context) : FrameLayout(context) {
             scrollView,
             LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
+        bottomFadeMask.visibility = View.GONE
         bottomFadeMask.fadeHeightPx = fogTotalHeightPx.toFloat()
         scrollHost.addView(
             bottomFadeMask,
@@ -503,6 +531,46 @@ class ConversationsView(context: Context) : FrameLayout(context) {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
         mainColumn.addView(searchAndTerminalRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        connectionBanner.apply {
+            visibility = View.GONE
+            gravity = Gravity.CENTER
+            setTextColor(0xFF5F4B00.toInt())
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = ShellFonts.medium(context)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(context.shellDp(12), 0, context.shellDp(12), 0)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = context.shellDp(17).toFloat()
+                setColor(0xFFFEF7E0.toInt())
+                setStroke(context.shellDp(1), 0xFFF5DF9D.toInt())
+            }
+        }
+        mainColumn.addView(connectionBanner, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, context.shellDp(34)
+        ).apply {
+            marginStart = context.shellDp(16)
+            marginEnd = context.shellDp(16)
+            bottomMargin = context.shellDp(8)
+        })
+        uiPluginsStripScroll.apply {
+            visibility = View.GONE
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            setPadding(context.shellDp(16), context.shellDp(2), context.shellDp(16), context.shellDp(8))
+            clipToPadding = false
+        }
+        uiPluginsStripRow.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        uiPluginsStripScroll.addView(uiPluginsStripRow, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        mainColumn.addView(uiPluginsStripScroll, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
         mainColumn.addView(scrollHost, LinearLayout.LayoutParams(
@@ -583,25 +651,41 @@ class ConversationsView(context: Context) : FrameLayout(context) {
 
     fun isConversationListAtTop(): Boolean = !scrollView.canScrollVertically(-1)
 
+    private data class DeviceMenuEntry(
+        val key: String,
+        val label: String,
+        val instanceId: String?,
+        val online: Boolean?
+    )
+
+    /**
+     * One list: All devices, then every computer by its full name (computers reported by the
+     * official ListInstances poll first, then any only seen in conversations), then Remote.
+     */
+    private fun deviceMenuEntries(): List<DeviceMenuEntry> {
+        val out = ArrayList<DeviceMenuEntry>()
+        out.add(DeviceMenuEntry(ConversationDeviceParser.KEY_ALL, context.getString(R.string.device_filter_all), null, null))
+        val seen = HashSet<String>()
+        val instances = remoteInstances.sortedWith(
+            compareByDescending<RemoteInstance> { it.id == currentInstanceId }.thenByDescending { it.online }
+        )
+        for (inst in instances) {
+            val name = inst.name.ifBlank { inst.id.take(8) }
+            val key = deviceLabels.keys.firstOrNull { it.equals(name, ignoreCase = true) } ?: name
+            if (!seen.add(key.lowercase(Locale.ROOT))) continue
+            out.add(DeviceMenuEntry(key, name, inst.id, inst.online))
+        }
+        for (key in deviceLabels.keys) {
+            if (key == ConversationDeviceParser.KEY_REMOTE || key == ConversationDeviceParser.KEY_ALL) continue
+            if (!seen.add(key.lowercase(Locale.ROOT))) continue
+            out.add(DeviceMenuEntry(key, key, null, null))
+        }
+        out.add(DeviceMenuEntry(ConversationDeviceParser.KEY_REMOTE, ConversationDeviceParser.LABEL_REMOTE, null, null))
+        return out
+    }
+
     private fun showDeviceFilterMenu() {
-        val labels = ArrayList<String>()
-        val keys = ArrayList<String>()
-        labels.add(context.getString(R.string.device_filter_all))
-        keys.add(ConversationDeviceParser.KEY_ALL)
-        val seenLabels = HashSet<String>()
-        seenLabels.add(labels[0])
-        for ((key, label) in deviceLabels) {
-            if (seenLabels.add(label)) {
-                labels.add(label)
-                keys.add(key)
-            }
-        }
-        if (allItems.any { it.deviceKey == ConversationDeviceParser.KEY_REMOTE } &&
-            seenLabels.add(ConversationDeviceParser.LABEL_REMOTE)
-        ) {
-            labels.add(ConversationDeviceParser.LABEL_REMOTE)
-            keys.add(ConversationDeviceParser.KEY_REMOTE)
-        }
+        val entries = deviceMenuEntries()
         val pad = context.shellDp(6)
         val menuBg = shellRoundedBg(palette.surface, context.shellDp(18).toFloat(), palette.divider, context.shellDp(1).coerceAtLeast(1))
         val container = LinearLayout(context).apply {
@@ -622,10 +706,15 @@ class ConversationsView(context: Context) : FrameLayout(context) {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             elevation = context.shellDp(8).toFloat()
         }
-        for (i in labels.indices) {
-            val selected = keys[i] == selectedDeviceKey
+        for (entry in entries) {
+            val selected = entry.key.equals(selectedDeviceKey, ignoreCase = true)
+            val dot = when (entry.online) {
+                true -> "\u25CF  "
+                false -> "\u25CB  "
+                null -> ""
+            }
             val labelView = TextView(context).apply {
-                text = labels[i]
+                text = dot + entry.label
                 setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
                 typeface = if (selected) ShellFonts.medium(context) else ShellFonts.regular(context)
                 setTextColor(if (selected) palette.accent else palette.text)
@@ -636,11 +725,20 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                 isClickable = true
                 background = shellRippleBg(Color.TRANSPARENT, context.shellDp(12).toFloat(), palette.ripple)
                 setOnClickListener {
-                    if (selectedDeviceKey != keys[i]) {
-                        selectedDeviceKey = keys[i]
+                    popup.dismiss()
+                    if (!entry.key.equals(selectedDeviceKey, ignoreCase = true)) {
+                        selectedDeviceKey = entry.key
                         renderList()
                     }
-                    popup.dismiss()
+                    onComputerChosen?.invoke(
+                        when {
+                            entry.key.equals(ConversationDeviceParser.KEY_ALL, ignoreCase = true) -> ""
+                            entry.key.equals(ConversationDeviceParser.KEY_REMOTE, ignoreCase = true) -> "Remote"
+                            else -> entry.label
+                        }
+                    )
+                    val id = entry.instanceId
+                    if (id != null && id != currentInstanceId) onInstanceSelected?.invoke(id)
                 }
             }
             container.addView(labelView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, context.shellDp(46)))
@@ -648,10 +746,65 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         popup.showAsDropDown(deviceFilterPill, 0, context.shellDp(6))
     }
 
+    /**
+     * Compact red banner under the search bar; null hides it. [dashedWord] gets a dashed underline
+     * and the whole banner is tappable when [onClick] is set.
+     */
+    fun setConnectionBanner(message: String?, dashedWord: String? = null, onClick: (() -> Unit)? = null) {
+        val text = message?.trim().orEmpty()
+        if (text.isEmpty()) {
+            if (connectionBanner.visibility == View.VISIBLE) {
+                connectionBanner.animate().cancel()
+                connectionBanner.animate().alpha(0f).setDuration(160L).withEndAction {
+                    connectionBanner.visibility = View.GONE
+                }.start()
+            }
+            return
+        }
+        connectionBanner.dashedWord = dashedWord
+        connectionBanner.text = text
+        connectionBanner.invalidate()
+        if (onClick != null) {
+            connectionBanner.isClickable = true
+            connectionBanner.setOnLongClickListener { true }
+            var downAt = 0L
+            connectionBanner.setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> downAt = android.os.SystemClock.uptimeMillis()
+                    android.view.MotionEvent.ACTION_UP -> {
+                        if (android.os.SystemClock.uptimeMillis() - downAt < 350L) {
+                            v.performClick()
+                            onClick()
+                        }
+                    }
+                }
+                true
+            }
+        } else {
+            connectionBanner.setOnTouchListener(null)
+            connectionBanner.setOnClickListener(null)
+            connectionBanner.isClickable = false
+        }
+        connectionBanner.animate().cancel()
+        if (connectionBanner.visibility != View.VISIBLE) {
+            connectionBanner.alpha = 0f
+            connectionBanner.visibility = View.VISIBLE
+            connectionBanner.animate().alpha(1f).setDuration(180L).start()
+        } else {
+            connectionBanner.alpha = 1f
+        }
+    }
+
     fun setLoading(isLoading: Boolean) {
         if (loading == isLoading) return
         loading = isLoading
         if (allItems.isEmpty()) renderList()
+    }
+
+    fun setUiPlugins(entries: List<NativePluginsView.UiPluginEntry>) {
+        // UI Plugin panel entries now live inside NativePluginsView below its pinned search bar.
+        uiPluginsStripRow.removeAllViews()
+        uiPluginsStripScroll.visibility = View.GONE
     }
 
     fun setTopContentInset(px: Int) {
@@ -666,6 +819,7 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         if (next == bottomContentInsetPx) return
         bottomContentInsetPx = next
         listContainer.setPadding(0, context.shellDp(4), 0, listBottomPaddingPx)
+        bottomFadeMask.visibility = View.GONE
         bottomFadeMask.fadeHeightPx = fogTotalHeightPx.toFloat()
         (bottomFadeMask.layoutParams as LayoutParams).height = fogTotalHeightPx
         bottomFadeMask.layoutParams = bottomFadeMask.layoutParams
@@ -781,7 +935,8 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                         running = isRunning,
                         deviceKey = parsedDevice.deviceKey,
                         deviceLabel = parsedDevice.deviceLabel,
-                        cleanPreview = parsedDevice.cleanPreview
+                        cleanPreview = parsedDevice.cleanPreview,
+                        accountLabel = obj.optString("sourceAccountLabel", "").trim().take(48)
                     )
                 )
             }
@@ -817,13 +972,52 @@ class ConversationsView(context: Context) : FrameLayout(context) {
             .apply()
     }
 
+    private val knownUpdatedAt = HashMap<String, Long>()
+
+    /** Moves an unpinned conversation to the top of the unpinned section upon new activity. */
+    fun promoteUnpinnedToTop(conversationId: String) {
+        val cid = conversationId.trim()
+        if (cid.isEmpty()) return
+        val match = allItems.firstOrNull {
+            !it.pinned && (it.id == cid || it.id.substringAfterLast('~') == cid)
+        } ?: return
+        val next = orderedItems().map { it.id }.toMutableList()
+        next.remove(match.id)
+        val firstUnpinnedIdx = orderedItems().indexOfFirst { !it.pinned }.coerceAtLeast(0)
+        next.add(firstUnpinnedIdx.coerceAtMost(next.size), match.id)
+        saveCustomOrder(next)
+        renderList()
+    }
+
     private fun orderedItems(): List<ConversationItem> {
         val withOverrides = allItems.map { item ->
             val override = localUnreadOverrides[item.id]
             if (override != null) item.copy(unread = override) else item
         }
         if (customOrder.isEmpty()) {
-            return withOverrides.sortedByDescending { it.pinned }
+            return withOverrides.sortedWith(
+                compareByDescending<ConversationItem> { it.pinned }
+                    .thenByDescending { if (it.pinned) false else it.running }
+                    .thenByDescending { it.updatedAt }
+            )
+        }
+        // Auto-float any unpinned conversation whose updatedAt increased or became active/running.
+        val promoted = ArrayList<String>()
+        for (item in withOverrides) {
+            val prev = knownUpdatedAt[item.id]
+            val becameMoreRecent = prev != null && item.updatedAt > prev
+            if (!item.pinned && (becameMoreRecent || (item.running && prev != null))) {
+                promoted.add(item.id)
+            }
+            if (item.updatedAt > 0L) knownUpdatedAt[item.id] = item.updatedAt
+        }
+        if (promoted.isNotEmpty()) {
+            val updatedOrder = customOrder.toMutableList()
+            for (id in promoted) {
+                updatedOrder.remove(id)
+                updatedOrder.add(0, id)
+            }
+            saveCustomOrder(updatedOrder)
         }
         val rank = HashMap<String, Int>(customOrder.size)
         customOrder.forEachIndexed { idx, id -> rank[id] = idx }
@@ -849,16 +1043,18 @@ class ConversationsView(context: Context) : FrameLayout(context) {
             if (!labels.containsKey(item.deviceKey)) labels[item.deviceKey] = item.deviceLabel
         }
         deviceLabels = labels
-        if (selectedDeviceKey != ConversationDeviceParser.KEY_ALL && !labels.containsKey(selectedDeviceKey)) {
-            selectedDeviceKey = ConversationDeviceParser.KEY_ALL
-        }
-        deviceFilterText.text = if (selectedDeviceKey == ConversationDeviceParser.KEY_ALL) {
-            context.getString(R.string.device_filter_all)
-        } else {
-            labels[selectedDeviceKey] ?: context.getString(R.string.device_filter_all)
+        val selectionKnown = selectedDeviceKey == ConversationDeviceParser.KEY_ALL ||
+            selectedDeviceKey == ConversationDeviceParser.KEY_REMOTE ||
+            labels.keys.any { it.equals(selectedDeviceKey, ignoreCase = true) } ||
+            remoteInstances.any { it.name.equals(selectedDeviceKey, ignoreCase = true) }
+        if (!selectionKnown) selectedDeviceKey = ConversationDeviceParser.KEY_ALL
+        deviceFilterText.text = when (selectedDeviceKey) {
+            ConversationDeviceParser.KEY_ALL -> context.getString(R.string.device_filter_all)
+            ConversationDeviceParser.KEY_REMOTE -> ConversationDeviceParser.LABEL_REMOTE
+            else -> selectedDeviceKey // full computer name
         }
         val filtered = source.filter { item ->
-            (selectedDeviceKey == ConversationDeviceParser.KEY_ALL || item.deviceKey == selectedDeviceKey) &&
+            (selectedDeviceKey == ConversationDeviceParser.KEY_ALL || item.deviceKey.equals(selectedDeviceKey, ignoreCase = true)) &&
                 (normalized.isEmpty() ||
                     item.title.lowercase(Locale.ROOT).contains(normalized) ||
                     item.preview.lowercase(Locale.ROOT).contains(normalized) ||
@@ -892,7 +1088,32 @@ class ConversationsView(context: Context) : FrameLayout(context) {
             return
         }
         emptyContainer.visibility = View.GONE
+        // Silent refresh must not move what the user is looking at: anchor the first visible
+        // row and restore its on-screen offset after rows are inserted/reordered above it.
+        val scrollY = scrollView.scrollY
+        var anchorId: String? = null
+        var anchorOffset = 0
+        if (scrollY > 0) {
+            for ((id, row) in rowCache) {
+                val v = row.view
+                if (v.parent !== listContainer || v.bottom <= scrollY) continue
+                if (anchorId == null || v.top < (rowCache[anchorId]?.view?.top ?: Int.MAX_VALUE)) {
+                    anchorId = id
+                    anchorOffset = v.top - scrollY
+                }
+            }
+        }
         bindRowsAndDividers(filtered)
+        val restoreId = anchorId
+        if (restoreId != null) {
+            val offset = anchorOffset
+            scrollView.post {
+                val v = rowCache[restoreId]?.view ?: return@post
+                if (v.parent !== listContainer) return@post
+                val target = (v.top - offset).coerceAtLeast(0)
+                if (target != scrollView.scrollY) scrollView.scrollTo(0, target)
+            }
+        }
     }
 
     /** Reuses cached row views and divider views, interleaving one divider between adjacent rows. */
@@ -1004,6 +1225,16 @@ class ConversationsView(context: Context) : FrameLayout(context) {
             }
             titleRow.addView(indicator)
         }
+        if (item.pinned) {
+            val pin = context.shellIcon(R.drawable.ic_pin, palette.textSecondary, 13).apply {
+                contentDescription = context.getString(R.string.conversations_pinned)
+                layoutParams = LinearLayout.LayoutParams(context.shellDp(13), context.shellDp(13)).apply {
+                    marginStart = context.shellDp(8)
+                    gravity = Gravity.TOP
+                }
+            }
+            titleRow.addView(pin)
+        }
         textColumn.addView(titleRow)
 
         val secondLine = LinearLayout(context).apply {
@@ -1013,8 +1244,14 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = context.shellDp(4) }
         }
+        val baseSubtitle = item.cleanPreview.ifEmpty { item.preview }
+        val displaySubtitle = if (item.accountLabel.isNotBlank() && item.deviceKey != ConversationDeviceParser.KEY_REMOTE) {
+            if (baseSubtitle.isNotBlank()) "${item.accountLabel} · $baseSubtitle" else "${item.accountLabel} · ${item.deviceLabel}"
+        } else {
+            baseSubtitle
+        }
         val previewText = TextView(context).apply {
-            text = item.cleanPreview.ifEmpty { item.preview }
+            text = displaySubtitle
             setTextColor(palette.textSecondary)
             setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = ShellFonts.regular(context)
@@ -1041,15 +1278,6 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         secondLine.addView(timeText)
         textColumn.addView(secondLine)
         row.addView(textColumn)
-        if (item.pinned) {
-            val pin = context.shellIcon(R.drawable.ic_pin, palette.textSecondary, 18).apply {
-                contentDescription = context.getString(R.string.conversations_pinned)
-                layoutParams = LinearLayout.LayoutParams(context.shellDp(18), context.shellDp(18)).apply {
-                    marginStart = context.shellDp(10)
-                }
-            }
-            row.addView(pin)
-        }
         return row
     }
 
@@ -1263,6 +1491,7 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         addMenuItem(if (item.pinned) "Unpin" else "Pin", palette.text) {
             val nextPinned = !item.pinned
             allItems = allItems.map { if (it.id == item.id) it.copy(pinned = nextPinned) else it }
+            ShellCache.setConversationPinned(context, item.id, nextPinned)
             renderList()
             onConversationAction?.invoke(item, if (nextPinned) "pin" else "unpin", null)
         }
@@ -1708,12 +1937,12 @@ private class FadeMaskView(context: Context) : View(context) {
                 0f, 0f, 0f, fadeEnd,
                 intArrayOf(
                     Color.argb(0x00, r, g, b),
-                    Color.argb(0x2E, r, g, b),
-                    Color.argb(0x80, r, g, b),
-                    Color.argb(0xBF, r, g, b),
-                    Color.argb(0xE6, r, g, b)
+                    Color.argb(0x26, r, g, b),
+                    Color.argb(0x6B, r, g, b),
+                    Color.argb(0xC2, r, g, b),
+                    Color.argb(0xFF, r, g, b)
                 ),
-                floatArrayOf(0f, 0.25f, 0.55f, 0.8f, 1f),
+                floatArrayOf(0f, 0.28f, 0.56f, 0.80f, 1f),
                 Shader.TileMode.CLAMP
             )
         }
@@ -1721,7 +1950,7 @@ private class FadeMaskView(context: Context) : View(context) {
         if (fadeEnd < height) {
             canvas.drawRect(
                 0f, fadeEnd, width.toFloat(), height.toFloat(),
-                Paint().apply { color = Color.argb(0xE6, r, g, b) }
+                Paint().apply { color = Color.argb(0xFF, r, g, b) }
             )
         }
     }

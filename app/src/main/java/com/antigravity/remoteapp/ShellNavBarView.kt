@@ -80,19 +80,16 @@ internal class ShellNavBarView(context: Context) : FrameLayout(context) {
 
         addItem(ShellTab.CONVERSATIONS, R.drawable.ic_nav_chat_outline, R.drawable.ic_nav_chat_filled, context.getString(R.string.nav_conversations))
         addItem(ShellTab.AUTOMATIONS, R.drawable.ic_nav_automation_outline, R.drawable.ic_nav_automation_filled, context.getString(R.string.nav_automations))
-        addItem(ShellTab.PLUGINS, R.drawable.ic_nav_plugins_outline, R.drawable.ic_nav_plugins_filled, context.getString(R.string.nav_plugins))
-        addItem(ShellTab.MEOW, R.drawable.ic_nav_meow_outline, R.drawable.ic_nav_meow_filled, "Meow")
-        items.lastOrNull()?.let { last ->
-            val lp = last.item.layoutParams as? LinearLayout.LayoutParams
-            if (lp != null) {
-                lp.marginEnd = 0
-                last.item.layoutParams = lp
+        items.lastOrNull()?.let { leftInner ->
+            (leftInner.item.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.marginEnd = fabGapPx
+                leftInner.item.layoutParams = lp
             }
         }
 
         fab.apply {
             layoutParams = LinearLayout.LayoutParams(fabPx, fabPx).apply {
-                marginStart = fabGapPx
+                marginEnd = fabGapPx
             }
             isClickable = true
             isFocusable = true
@@ -109,6 +106,16 @@ internal class ShellNavBarView(context: Context) : FrameLayout(context) {
         }
         fab.addView(fabIcon)
         row.addView(fab)
+
+        addItem(ShellTab.PLUGINS, R.drawable.ic_nav_plugins_outline, R.drawable.ic_nav_plugins_filled, context.getString(R.string.nav_plugins))
+        addItem(ShellTab.MEOW, R.drawable.ic_nav_meow_outline, R.drawable.ic_nav_meow_filled, "Meow")
+        items.lastOrNull()?.let { last ->
+            val lp = last.item.layoutParams as? LinearLayout.LayoutParams
+            if (lp != null) {
+                lp.marginEnd = 0
+                last.item.layoutParams = lp
+            }
+        }
 
         applyPalette()
     }

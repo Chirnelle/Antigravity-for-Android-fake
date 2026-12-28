@@ -96,7 +96,12 @@ enum class ShellMode {
 class MainActivity : AppCompatActivity() {
 
     companion object {
+        @Volatile
+        private var coldStartNewChatDone: Boolean = false
         private const val TAG = "MainActivity"
+        private val INSTANCE_ID = Regex("[A-Za-z0-9_-]{8,96}")
+        private val INSTANCE_ROUTE = Regex("/r/([A-Za-z0-9_-]{8,96})")
+        private val REMOTE_CONTROL_URL = Regex("^https://antigravity\\.google\\.com/r/", RegexOption.IGNORE_CASE)
         private const val PATCH_STYLE_ID = "ag_mobile_patch_style"
         private const val MAX_ATTACH_FILES = 8
         private const val MAX_ATTACH_BYTES = 3 * 1024 * 1024
@@ -149,6 +154,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var chatTopBackBtn: ImageView
     private lateinit var chatModelPill: LinearLayout
     private lateinit var chatModelText: TextView
+    private lateinit var chatModelArrow: ImageView
     private lateinit var chatPermissionsBtn: ImageView
     private var veilHideRunnable: Runnable? = null
     private var activeWebCacheKey: String = ""
@@ -173,7 +179,9 @@ class MainActivity : AppCompatActivity() {
     private var webLoadErrorUrl: String = ""
     private lateinit var chromeLayer: FrameLayout
     private lateinit var conversationsPullAura: PullAuraView
+    private lateinit var sharedBottomFog: View
     private lateinit var navBar: ShellNavBarView
+    private var navBarShown: Boolean = true
     private lateinit var subpageHost: FrameLayout
     private lateinit var overlayContainer: FrameLayout
 
@@ -223,6 +231,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var conversationSidePanel: ConversationSidePanelView
     private lateinit var preloadedTabsView: PreloadedTabsView
     private lateinit var nativeAutomationsView: NativeAutomationsView
+    private lateinit var nativePluginsView: NativePluginsView
+    private lateinit var uiPluginPanelView: UiPluginPanelView
     private var automationsHarvestToken = 0
     private var currentPermissionPreset: String = "Turbo"
     private var currentModelName: String = ""
@@ -260,8 +270,231 @@ class MainActivity : AppCompatActivity() {
 
     private var deepLinkHandled = false
     private var pendingOpenTerminal = false
+    private var lastConversationPreloadAt = 0L
+    private val conversationRecoverBackoff = Backoff(baseMs = 3_000L, capMs = 60_000L)
+    private var conversationRecoverRunnable: Runnable? = null
+    private val webLoadErrorBackoff = Backoff(baseMs = 900L, capMs = 30_000L)
+    private val networkListener: (Boolean) -> Unit = { online ->
+        if (online) onNetworkRegained() else onNetworkLost()
+    }
+
+    // ---- Conversation-list connection banner (red, under the search bar) ----
+    private var conversationsSyncedSinceArm = false
+    private var conversationsStalled = false
+    private var conversationsSyncWatchdog: Runnable? = null
+    private val conversationsSyncTimeoutMs = 20_000L
+
+    private fun updateConversationsConnectionBanner() {
+        if (!::conversationsView.isInitialized) return
+        val onboarding = isOnboardingPage()
+        val netIssue = !ConnectionSupervisor.isOnline || webLoadErrorUrl.isNotBlank() || conversationsStalled
+        val bridgeOffline = !BridgeAutoDiscovery.isBridgeConnected
+        when {
+            onboarding && !conversationsSyncedSinceArm -> {
+                conversationsView.setConnectionBanner(null)
+                maybeHandleOnboarding()
+            }
+            netIssue && SystemClock.uptimeMillis() < conversationsRetryingUntil ->
+                conversationsView.setConnectionBanner("Retrying…")
+            netIssue ->
+                conversationsView.setConnectionBanner("Network issue, tap to retry", "retry") { retryConversationsNow() }
+            bridgeOffline ->
+                conversationsView.setConnectionBanner("PC Bridge disconnected, tap to reconnect", "reconnect") {
+                    conversationsView.setConnectionBanner("Reconnecting PC Bridge…")
+                    BridgeAutoDiscovery.discoverAndPairIfNeeded(applicationContext, force = true) {
+                        updateConversationsConnectionBanner()
+                    }
+                }
+            else -> conversationsView.setConnectionBanner(null)
+        }
+    }
+
+    private var conversationsRetryingUntil = 0L
+
+    private var onboardingAutoClicks = 0
+    private var onboardingDialogShown = false
+    private var onboardingTickRunnable: Runnable? = null
+
+    // Only advances plain intro steps; never touches anything that looks like consent/terms.
+    private val onboardingAutoJs = """(function(){try{
+        var t=(document.body&&document.body.innerText)||'';
+        if(/terms|privacy|agree|accept|consent|permission|条款|同意|隐私/i.test(t)) return 'needs-user';
+        var ok=/^(next|continue|get started|let's go|lets go|start|skip|done|finish)$/i;
+        var bs=[].slice.call(document.querySelectorAll('button,[role=button]'));
+        for(var i=0;i<bs.length;i++){var l=(bs[i].innerText||'').trim();
+          if(ok.test(l)&&!bs[i].disabled){bs[i].click();return 'clicked:'+l;}}
+        return 'none';}catch(e){return 'err';}})()"""
+
+    /** Auto-advances safe onboarding steps; falls back to a native prompt if user input is needed. */
+    private fun maybeHandleOnboarding() {
+        if (onboardingTickRunnable != null || onboardingDialogShown) return
+        val r = Runnable {
+            onboardingTickRunnable = null
+            if (isFinishing || isDestroyed) return@Runnable
+            if (!isOnboardingPage()) {
+                onboardingAutoClicks = 0
+                onboardingDialogShown = false
+                updateConversationsConnectionBanner()
+                return@Runnable
+            }
+            if (onboardingAutoClicks >= 8) {
+                showOnboardingDialog()
+                return@Runnable
+            }
+            onboardingAutoClicks++
+            val wv = WebViewHolder.get()
+            if (wv == null) {
+                showOnboardingDialog()
+                return@Runnable
+            }
+            wv.evaluateJavascript(onboardingAutoJs) { res ->
+                uiHandler.post {
+                    if (res?.contains("clicked") == true) {
+                        Log.i("AG_CONN", "onboarding auto-advance $res")
+                        maybeHandleOnboarding()
+                    } else {
+                        showOnboardingDialog()
+                    }
+                }
+            }
+        }
+        onboardingTickRunnable = r
+        uiHandler.postDelayed(r, 1500L)
+    }
+
+    private fun showOnboardingDialog() {
+        if (onboardingDialogShown || isFinishing || isDestroyed) return
+        onboardingDialogShown = true
+        val slot = AccountRegistry.activeSlot(this)
+        ShellDialog.showConfirm(
+            context = this,
+            palette = ShellPalette.of(currentDark),
+            title = "Complete Account Onboarding",
+            message = "${slot.email.ifBlank { slot.displayName() }} needs to complete initial Antigravity onboarding before conversations can load.",
+            positiveLabel = "Continue",
+            negativeLabel = "Later",
+            isDestructive = false
+        ) {
+            openOnboardingOverlay()
+        }
+    }
+
+    private fun isOnboardingPage(): Boolean =
+        WebViewHolder.currentUrl().contains("onboarding", ignoreCase = true)
+
+    /** Immediate manual retry: reset backoffs, nudge the page streams, and reload the official page. */
+    private fun retryConversationsNow() {
+        conversationsRetryingUntil = SystemClock.uptimeMillis() + 8_000L
+        conversationRecoverBackoff.reset()
+        webLoadErrorBackoff.reset()
+        cancelWebLoadErrorRetry()
+        ConnectionSupervisor.softReconnect()
+        WebViewHolder.reloadOrLoad(KeepAliveService.START_URL)
+        armConversationsSyncWatchdog()
+        updateConversationsConnectionBanner()
+        uiHandler.postDelayed({ updateConversationsConnectionBanner() }, 8_100L)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun openOnboardingOverlay() {
+        closeOAuthPopup(refreshMain = false)
+        val slot = AccountRegistry.activeSlot(this)
+        val overlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundColor(Color.WHITE)
+            setPadding(insetLeft, insetTop, insetRight, maxOf(insetBarsBottom, imeBottom))
+        }
+        val child = WebView(this)
+        val isolated = slot.profileName != AccountRegistry.DEFAULT_PROFILE_NAME && AccountRegistry.isMultiProfileSupported()
+        if (isolated) runCatching { androidx.webkit.WebViewCompat.setProfile(child, slot.profileName) }
+        child.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+            topMargin = dp(48)
+        }
+        child.setBackgroundColor(Color.WHITE)
+        child.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            userAgentString = AccountRegistry.resolveChromeMobileUserAgent(this@MainActivity)
+        }
+        val cm = (if (isolated) {
+            runCatching { androidx.webkit.ProfileStore.getInstance().getProfile(slot.profileName)?.cookieManager }.getOrNull()
+        } else null) ?: CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(child, true)
+        child.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, u: String?) {
+                super.onPageFinished(view, u)
+                runCatching { cm.flush() }
+            }
+        }
+        child.webChromeClient = WebChromeClient()
+        fun finish() {
+            closeOAuthPopup(refreshMain = false)
+            onboardingAutoClicks = 0
+            onboardingDialogShown = false
+            WebViewHolder.loadUrl(KeepAliveService.START_URL)
+            conversationsStalled = false
+            armConversationsSyncWatchdog()
+            updateConversationsConnectionBanner()
+        }
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(16), dp(4), dp(12), dp(4))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48), Gravity.TOP)
+        }
+        topBar.addView(TextView(this).apply {
+            text = "完成初次引导·${slot.email.ifBlank { slot.displayName() }}"
+            setTextColor(0xFF1F1F1F.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = ShellFonts.medium(this@MainActivity)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        topBar.addView(TextView(this).apply {
+            text = "✕"
+            setTextColor(0xFF444746.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener { finish() }
+        })
+        child.loadUrl("https://antigravity.google.com/remote?path=%2Fonboarding")
+        overlay.addView(child)
+        overlay.addView(topBar)
+        overlayContainer.addView(overlay)
+        oauthOverlay = overlay
+        oauthWebView = child
+        updateSystemBarIcons()
+    }
+
+    /** Starts (or restarts) the "list never synced" watchdog; a sync clears the stalled state. */
+    private fun armConversationsSyncWatchdog() {
+        conversationsSyncWatchdog?.let { uiHandler.removeCallbacks(it) }
+        conversationsSyncedSinceArm = false
+        val r = Runnable {
+            conversationsSyncWatchdog = null
+            if (!conversationsSyncedSinceArm) {
+                conversationsStalled = true
+                updateConversationsConnectionBanner()
+            }
+        }
+        conversationsSyncWatchdog = r
+        uiHandler.postDelayed(r, conversationsSyncTimeoutMs)
+        uiHandler.postDelayed({ updateConversationsConnectionBanner() }, 4_000L)
+    }
+
+    private fun onConversationsSynced() {
+        conversationsSyncedSinceArm = true
+        conversationsStalled = false
+        updateConversationsConnectionBanner()
+    }
     private var snapshotOverlay: View? = null
     private var snapshotDismissRunnable: Runnable? = null
+    private var bitmapCaptureRunnable: Runnable? = null
     private var snapshotSessionActive = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -565,7 +798,19 @@ class MainActivity : AppCompatActivity() {
         chatModelText = shellText("Model", initialPalette.text, 20f, bold = false, maxLines = 1).apply {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             ellipsize = android.text.TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            maxWidth = dp(185)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        chatModelArrow = ImageView(this).apply {
+            setImageResource(R.drawable.ic_chevron_down_obtuse)
+            setColorFilter(initialPalette.textSecondary)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+                marginStart = dp(5)
+            }
         }
         chatModelPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -573,18 +818,14 @@ class MainActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
             elevation = 0f
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(8), dp(8), dp(10), dp(8))
             background = shellRippleBg(Color.TRANSPARENT, dp(18).toFloat(), initialPalette.ripple)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = dp(8)
-                marginEnd = dp(4)
+                marginEnd = dp(12)
             }
             addView(chatModelText)
-            addView(
-                shellText(" ▾", initialPalette.textSecondary, 18f, bold = false).apply {
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                }
-            )
+            addView(chatModelArrow)
             setOnClickListener { showNativeModelMenu() }
         }
         chatPermissionsBtn = shellIcon(R.drawable.ic_shield_check, initialPalette.textSecondary, 32).apply {
@@ -597,12 +838,12 @@ class MainActivity : AppCompatActivity() {
         chatTopBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP or Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(10), dp(10), dp(64))
+            setPadding(dp(10), dp(10), dp(10), dp(32))
             background = chatTopBarGradient(currentDark)
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(132),
+                dp(99),
                 Gravity.TOP
             )
             addView(chatTopBackBtn)
@@ -627,13 +868,24 @@ class MainActivity : AppCompatActivity() {
             )
         }
         chromeLayer.addView(conversationsPullAura)
+        sharedBottomFog = View(this).apply {
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            background = bottomFogGradient(false)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(336),
+                Gravity.BOTTOM
+            )
+        }
+        chromeLayer.addView(sharedBottomFog)
         navBar = ShellNavBarView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.END
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply {
-                marginEnd = dp(16)
                 bottomMargin = dp(12)
             }
             palette = ShellPalette.of(currentDark)
@@ -715,6 +967,8 @@ class MainActivity : AppCompatActivity() {
         }
         profileView.palette = ShellPalette.originalLightPalette()
         profileView.onAddAccount = { handleAddAccount() }
+        profileView.onSwitchAccount = { accountId -> switchAccount(accountId) }
+        profileView.onRemoveAccount = { slot -> confirmRemoveAccount(slot) }
         profileView.onScanConnect = { launchQrScan() }
         profileView.onSignIn = { openSignInFlow() }
         profileView.onSignOut = { confirmSignOut() }
@@ -739,6 +993,15 @@ class MainActivity : AppCompatActivity() {
                     navBar.translationY = dyPx - insetBarsBottom
                     navBar.alpha = alpha
                     navBar.setInteractionEnabled(interactive)
+                }
+            }
+            if (::sharedBottomFog.isInitialized) {
+                if (!visible || currentTab == ShellTab.MEOW) {
+                    sharedBottomFog.visibility = View.GONE
+                    sharedBottomFog.alpha = 1f
+                } else {
+                    sharedBottomFog.visibility = View.VISIBLE
+                    sharedBottomFog.alpha = alpha
                 }
             }
         }
@@ -783,6 +1046,9 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        ConnectionSupervisor.start(applicationContext)
+        ConnectionSupervisor.listeners.add(networkListener)
+        ConversationBitmapCache.preloadRecentAsync(applicationContext)
         AndroidBridge.themeListener = { isDark, color -> applyWebTheme(isDark, color) }
         AndroidBridge.pageInteractiveListener = { _ ->
             Log.i("AG_PERF", "PageInteractive")
@@ -791,15 +1057,23 @@ class MainActivity : AppCompatActivity() {
         }
         AndroidBridge.conversationsListener = { json ->
             ShellCache.saveConversations(this, json)
-            conversationsView.setConversationsJson(json)
+            conversationsView.setConversationsJson(ShellCache.conversationsJsonMerged(this))
             conversationsView.setLoading(false)
-            Thread { PreloadCacheStore.preloadRecentConversations(applicationContext) }.start()
+            onConversationsSynced()
+            // List syncs arrive often; preloading reads cache files, so throttle it.
+            val now = SystemClock.uptimeMillis()
+            if (now - lastConversationPreloadAt > 30_000L) {
+                lastConversationPreloadAt = now
+                Thread { PreloadCacheStore.preloadRecentConversations(applicationContext) }.start()
+            }
         }
         AndroidBridge.profileListener = { json ->
             val resolved = resolveProfileJson(json)
             ShellCache.saveProfile(this, resolved)
+            AccountRegistry.upsertProfileFromJson(this, WebViewHolder.activeAccountId, resolved)
             MultiAccountStore(this).upsertFromProfileJson(resolved)
             profileView.applyProfileJson(resolved)
+            profileView.refreshAccountList()
             syncProfileMembership(resolved)
             updateFirstNameFromProfile(resolved)
         }
@@ -828,8 +1102,27 @@ class MainActivity : AppCompatActivity() {
         AndroidBridge.webDialogListener = { raw ->
             if (::webDialogController.isInitialized) webDialogController.showFromJson(raw)
         }
+        AndroidBridge.instancesListener = { raw -> applyRemoteInstances(raw) }
+        AndroidBridge.composerMenuListener = { json ->
+            if (::conversationOverlay.isInitialized) conversationOverlay.onComposerMenuResult(json)
+        }
+        AndroidBridge.domDumpListener = { data, fromSubFrame -> saveDomDump(data, fromSubFrame) }
+        conversationsView.onInstanceSelected = { id -> switchToInstance(id) }
+        conversationsView.onComputerChosen = { label ->
+            if (::conversationOverlay.isInitialized) conversationOverlay.setPreferredMachine(label)
+        }
         AndroidBridge.webDialogClosedListener = { raw ->
             if (::webDialogController.isInitialized) webDialogController.onWebDialogClosed(raw)
+        }
+        AndroidBridge.marketPluginDetailListener = { raw ->
+            if (currentMode == ShellMode.PLUGINS && ::nativePluginsView.isInitialized && nativePluginsView.isMarketplaceActive()) {
+                runCatching { nativePluginsView.showMarketPluginDetail(JSONObject(raw)) }
+            }
+        }
+        AndroidBridge.marketPluginAddResultListener = { raw ->
+            if (::nativePluginsView.isInitialized) {
+                runCatching { nativePluginsView.onMarketAddResult(JSONObject(raw)) }
+            }
         }
         AndroidBridge.swipeLockListener = { locked ->
             webCardHost.swipeLocked = locked
@@ -878,7 +1171,10 @@ class MainActivity : AppCompatActivity() {
                         pendingConversationSendTimeout?.let { uiHandler.removeCallbacks(it) }
                         pendingConversationSendTimeout = null
                         pendingConversationSendId = ""
-                        if (::conversationOverlay.isInitialized) conversationOverlay.onSendResult(sentId, ok)
+                        if (!ok) Log.w(TAG, "AG_SEND failed: ${AndroidBridge.lastShellActionError.ifBlank { "(no reason)" }}")
+                        if (::conversationOverlay.isInitialized) {
+                            conversationOverlay.onSendResult(sentId, ok, if (ok) "" else AndroidBridge.lastShellActionError)
+                        }
                         if (ok) {
                             uiHandler.postDelayed({ requestConversationSnapshot() }, 260L)
                             uiHandler.postDelayed({ requestConversationSnapshot() }, 720L)
@@ -988,7 +1284,18 @@ class MainActivity : AppCompatActivity() {
             LocalStorageManager.pruneExpiredCache(applicationContext)
             PreloadCacheStore.warmUp(applicationContext)
         }.start()
+        val bridgeConnListener: (Boolean) -> Unit = { connected ->
+            updateConversationsConnectionBanner()
+            if (connected && ::nativeAutomationsView.isInitialized && nativeAutomationsView.visibility == View.VISIBLE) {
+                nativeAutomationsView.refreshFromPcBridge()
+            }
+            if (connected && ::nativePluginsView.isInitialized) {
+                nativePluginsView.refreshInventory(showSpinner = false)
+            }
+        }
+        BridgeAutoDiscovery.addConnectionListener(bridgeConnListener)
         BridgeAutoDiscovery.discoverAndPairIfNeeded(applicationContext)
+        BridgeAutoDiscovery.startAutoReconnect(applicationContext)
 
         attachMainWebView()
         webContainer.addView(webTransitionVeil)
@@ -1029,24 +1336,38 @@ class MainActivity : AppCompatActivity() {
                         if (pendingConversationSendId == id) {
                             pendingConversationSendId = ""
                             pendingConversationSendTimeout = null
+                            Log.w(TAG, "AG_SEND failed: timed out waiting for the page")
                             if (::conversationOverlay.isInitialized) conversationOverlay.onSendResult(id, false)
                         }
                     }
                     pendingConversationSendTimeout = timeout
                     val hasAtt = ::conversationOverlay.isInitialized && conversationOverlay.hasAttachments()
-                    uiHandler.postDelayed(timeout, if (hasAtt) 16000L else 9000L)
                     val cmd = JSONObject()
                         .put("cmd", "sendConversationMessage")
                         .put("id", id)
                         .put("text", text)
                     if (hasAtt) cmd.put("hasAttachment", true)
+                    var tokenCount = 0
                     if (!tokensJson.isNullOrEmpty() && tokensJson != "[]" && tokensJson.length <= 6000) {
-                        runCatching { cmd.put("tokens", org.json.JSONArray(tokensJson)) }
+                        runCatching {
+                            val arr = org.json.JSONArray(tokensJson)
+                            tokenCount = arr.length()
+                            cmd.put("tokens", arr)
+                        }
                     }
+                    if (firstCardMode == "newchat" && ::conversationOverlay.isInitialized) {
+                        // The page switches the official location to match the native picker first.
+                        conversationOverlay.machineSelectionJson()?.let { cmd.put("machine", it) }
+                    }
+                    // Must outlast the page's own flow (location pick, menu waits, confirmation) so its
+                    // precise failure reason arrives instead of a bare timeout.
+                    val timeoutMs = 16000L + 7000L * tokenCount.coerceAtMost(3) + (if (hasAtt) 4000L else 0L)
+                    uiHandler.postDelayed(timeout, timeoutMs)
                     if (!WebViewHolder.postToAppFrame(cmd)) {
                         uiHandler.removeCallbacks(timeout)
                         pendingConversationSendTimeout = null
                         pendingConversationSendId = ""
+                        Log.w(TAG, "AG_SEND failed: page not reachable (no frame)")
                         conversationOverlay.onSendResult(id, false)
                     }
                 }
@@ -1094,6 +1415,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onStopGeneration() {
+                    if (::webDialogController.isInitialized && webDialogController.isStopButtonBlocked()) return
                     WebViewHolder.postToAppFrame(JSONObject().put("cmd", "stopConversation"))
                 }
 
@@ -1162,6 +1484,17 @@ class MainActivity : AppCompatActivity() {
                     }
                     olderLoadTimeout = timeout
                     uiHandler.postDelayed(timeout, 3800L)
+                }
+
+                override fun onComposerMenuQuery(requestId: String, trigger: String, category: String, query: String) {
+                    WebViewHolder.postToAppFrame(
+                        JSONObject()
+                            .put("cmd", "composerMenuQuery")
+                            .put("requestId", requestId)
+                            .put("trigger", trigger)
+                            .put("category", category)
+                            .put("query", query)
+                    )
                 }
 
                 override fun onMachineSelected(id: String, label: String) {
@@ -1273,6 +1606,57 @@ class MainActivity : AppCompatActivity() {
             onAction = { actionId, value, fieldsJson -> requestAutomationAction(actionId, value, fieldsJson) }
         }
         webContainer.addView(nativeAutomationsView)
+        nativePluginsView = NativePluginsView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            palette = ShellPalette.of(false)
+            visibility = View.GONE
+            onMarketplaceModeChanged = { isMarketplace, headerHeightPx ->
+                applyPluginsMarketplaceLayout(isMarketplace, headerHeightPx)
+            }
+            onRequestBridgeReconnect = {
+                BridgeAutoDiscovery.discoverAndPairIfNeeded(applicationContext)
+            }
+            onUiPluginsUpdated = { entries ->
+                if (::conversationsView.isInitialized) {
+                    conversationsView.setUiPlugins(entries)
+                }
+            }
+            onOpenUiPlugin = { entry ->
+                openUiPluginPanel(entry)
+            }
+            onMarketDetailAddClicked = {
+                if (!WebViewHolder.postToAppFrame(JSONObject().put("cmd", "marketClickAdd"))) {
+                    WebViewHolder.get()?.evaluateJavascript(
+                        "(function(){try{if(window.__agClickMarketAdd)window.__agClickMarketAdd();}catch(e){}})();",
+                        null
+                    )
+                }
+            }
+            onMarketDetailClosed = {
+                if (!WebViewHolder.postToAppFrame(JSONObject().put("cmd", "marketExitDetail"))) {
+                    WebViewHolder.get()?.evaluateJavascript(
+                        "(function(){try{if(window.__agExitMarketDetail)window.__agExitMarketDetail();}catch(e){}})();",
+                        null
+                    )
+                }
+            }
+        }
+        webContainer.addView(nativePluginsView)
+        uiPluginPanelView = UiPluginPanelView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            visibility = View.GONE
+        }
+        rootContainer.addView(uiPluginPanelView)
+        conversationsView.onUiPluginSelected = { entry ->
+            openUiPluginPanel(entry)
+        }
+        nativePluginsView.refreshInventory(showSpinner = false)
         conversationSidePanel = ConversationSidePanelView(this).apply {
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             visibility = View.GONE
@@ -1281,7 +1665,7 @@ class MainActivity : AppCompatActivity() {
         }
         webContainer.addView(conversationSidePanel)
 
-        conversationsView.setConversationsJson(ShellCache.conversationsJson(this))
+        conversationsView.setConversationsJson(ShellCache.conversationsJsonMerged(this))
         conversationsView.setLoading(true)
         val cachedProfile = resolveProfileJson(ShellCache.profileJson(this))
         if (cachedProfile != ShellCache.profileJson(this)) ShellCache.saveProfile(this, cachedProfile)
@@ -1292,9 +1676,13 @@ class MainActivity : AppCompatActivity() {
         deepLinkHandled = false
         val initialDeepLink = officialDeepLink(intent)
         handleDeepLink(intent)
+        val isColdStart = savedInstanceState == null && !coldStartNewChatDone
+        coldStartNewChatDone = true
         if (initialDeepLink == null && !pendingOpenTerminal) {
             showConversationsScreen()
-            openNewChatCard()
+            if (isColdStart) {
+                openNewChatCard(coldStart = true)
+            }
         } else if (initialDeepLink != null) {
             showConversationsScreen()
             openDeepLinkCard(initialDeepLink)
@@ -1363,6 +1751,9 @@ class MainActivity : AppCompatActivity() {
             }, 250L)
         }
         maybeOpenPendingTerminal()
+        // Retries are parked while in background; pick them up again.
+        if (ConnectionSupervisor.isOnline) onNetworkRegained() else onNetworkLost()
+        if (!conversationsSyncedSinceArm || conversationsSyncWatchdog == null) armConversationsSyncWatchdog()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -1375,14 +1766,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (AppPrefs.isLightweight(this) && AppPrefs.isWarmHoldEnabled(this)) {
+            // Start while the Activity is still visible: from onStop Android 12+ may refuse
+            // background foreground-service starts. onResume cancels it again if we return.
+            KeepAliveService.startWarmHold(this)
+        }
+    }
+
     override fun onStop() {
         if (::baseLayer.isInitialized) baseLayer.onHostStopped()
         isForeground = false
         if (::meowView.isInitialized) meowView.setPageActive(false)
         if (::conversationOverlay.isInitialized) {
             runCatching {
-                conversationOverlay.currentLiveSnapshotJson()?.let {
-                    PreloadCacheStore.saveConversationSnapshot(applicationContext, it)
+                conversationOverlay.currentLiveSnapshotJson()?.let { snapJson ->
+                    val appCtx = applicationContext
+                    Thread {
+                        runCatching { PreloadCacheStore.saveConversationSnapshot(appCtx, snapJson) }
+                    }.start()
                 }
             }
         }
@@ -1390,8 +1793,9 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().flush()
         if (AppPrefs.isLightweight(this)) {
             if (AppPrefs.isWarmHoldEnabled(this)) {
+                // Warm hold was already requested in onPause (while still visible, which
+                // Android 12+ requires for starting a foreground service).
                 WebViewHolder.setRendererImportant()
-                KeepAliveService.startWarmHold(this)
             } else {
                 WebViewHolder.setRendererIdle()
             }
@@ -1447,6 +1851,11 @@ class MainActivity : AppCompatActivity() {
         AndroidBridge.locationPopupListener = null
         AndroidBridge.webDialogListener = null
         AndroidBridge.webDialogClosedListener = null
+        AndroidBridge.marketPluginDetailListener = null
+        AndroidBridge.marketPluginAddResultListener = null
+        AndroidBridge.instancesListener = null
+        AndroidBridge.composerMenuListener = null
+        AndroidBridge.domDumpListener = null
         if (::webDialogController.isInitialized) webDialogController.release()
         AndroidBridge.webModelsListener = null
         AndroidBridge.webActionAckListener = null
@@ -1463,6 +1872,12 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Log.d(TAG, "Biometric cancel skipped: ${e.javaClass.simpleName}")
         }
+        ConnectionSupervisor.listeners.remove(networkListener)
+        conversationRecoverRunnable?.let { uiHandler.removeCallbacks(it) }
+        conversationRecoverRunnable = null
+        if (::meowView.isInitialized) meowView.destroyWebView()
+        // Drop clients that capture this Activity so the process-wide WebView does not leak it.
+        WebViewHolder.resetToCoreClients()
         if (::headlessEngineHost.isInitialized) {
             WebViewHolder.detachFromActivity(headlessEngineHost)
         } else if (::webContainer.isInitialized) {
@@ -1505,6 +1920,17 @@ class MainActivity : AppCompatActivity() {
             profileView.setTopContentInset(top)
             profileView.setBottomContentInset(navTotalHeight)
         }
+        if (::nativeAutomationsView.isInitialized) {
+            nativeAutomationsView.setTopContentInset(top)
+            nativeAutomationsView.setBottomContentInset(navTotalHeight)
+        }
+        if (::nativePluginsView.isInitialized) {
+            nativePluginsView.setTopContentInset(top)
+            nativePluginsView.setBottomContentInset(navTotalHeight)
+        }
+        if (::uiPluginPanelView.isInitialized) {
+            uiPluginPanelView.setTopContentInset(top)
+        }
         if (::meowView.isInitialized) meowView.setSafeInsets(top, navTotalHeight)
         if (::conversationOverlay.isInitialized) conversationOverlay.setBottomContentInset(barsBottom)
         updateWebInsets()
@@ -1526,7 +1952,26 @@ class MainActivity : AppCompatActivity() {
         }
         if (::webContainer.isInitialized) {
             val webBottom = ime
-            webContainer.setPadding(0, top, 0, webBottom)
+            // Full-bleed behind transparent status bar so chatTopBar's fog gradient starts at y=0
+            // (very top of phone screen) and scrolled text softly peeks through like Gemini.
+            webContainer.setPadding(0, 0, 0, webBottom)
+        }
+        if (::sharedBottomFog.isInitialized) {
+            val fogH = insetBarsBottom + dp(12 + 76 + 248)
+            val fogLp = sharedBottomFog.layoutParams as? FrameLayout.LayoutParams
+            if (fogLp != null && fogLp.height != fogH) {
+                fogLp.height = fogH
+                sharedBottomFog.layoutParams = fogLp
+            }
+        }
+        if (::chatTopBar.isInitialized) {
+            val barLp = chatTopBar.layoutParams as? FrameLayout.LayoutParams
+            val targetH = top + dp(56)
+            if (barLp != null && barLp.height != targetH) {
+                barLp.height = targetH
+                chatTopBar.layoutParams = barLp
+            }
+            chatTopBar.setPadding(dp(10), top + dp(4), dp(10), dp(10))
         }
         if (::headlessEngineHost.isInitialized) {
             headlessEngineHost.setPadding(0, top, 0, ime)
@@ -1587,6 +2032,9 @@ class MainActivity : AppCompatActivity() {
         }
         if (::nativeAutomationsView.isInitialized) {
             nativeAutomationsView.palette = palette
+        }
+        if (::nativePluginsView.isInitialized) {
+            nativePluginsView.palette = palette
         }
         if (::chatTopBar.isInitialized) {
             chatTopBar.background = chatTopBarGradient(false)
@@ -1886,6 +2334,7 @@ class MainActivity : AppCompatActivity() {
                             true
                         )
                         webLoadingTickRunnable = null
+                        scheduleConversationAutoRecover()
                         return
                     }
                     WebLoadingPhase.BLOCKED -> {
@@ -1982,7 +2431,8 @@ class MainActivity : AppCompatActivity() {
             override fun run() {
                 if (webLoadingMaskProbeRunnable !== this) return
                 if (currentMode != ShellMode.CONVERSATION_CARD || webLoadingMaskTargetKey != targetKey ||
-                    !::conversationOverlay.isInitialized || !conversationOverlay.isWebLoadingMaskShowing()) {
+                    !::conversationOverlay.isInitialized ||
+                    !(conversationOverlay.isWebLoadingMaskShowing() || conversationOverlay.silentLoading)) {
                     webLoadingMaskProbeRunnable = null
                     return
                 }
@@ -2022,8 +2472,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun resetWebLoadErrorRetry() {
         cancelWebLoadErrorRetry()
+        webLoadErrorBackoff.reset()
         webLoadErrorRetryAttempt = 0
         webLoadErrorUrl = ""
+        updateConversationsConnectionBanner()
     }
 
     private fun sameRecoveryTarget(a: String?, b: String?): Boolean {
@@ -2040,6 +2492,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun coverMainFrameLoadError() {
         if (currentMode == ShellMode.CONVERSATION_CARD && ::conversationOverlay.isInitialized &&
+            conversationOverlay.visibility == View.VISIBLE && conversationOverlay.silentLoading) {
+            // Keep the cached transcript visible; retries continue in the background and a
+            // hard failure is surfaced by the loading state machine.
+            val key = currentWebTargetKeyForReady()
+            if (key.isNotBlank()) {
+                webLoadingMaskTargetKey = key
+                scheduleWebLoadingMaskTimeout(key)
+            }
+        } else if (currentMode == ShellMode.CONVERSATION_CARD && ::conversationOverlay.isInitialized &&
             conversationOverlay.visibility == View.VISIBLE) {
             val key = currentWebTargetKeyForReady()
             cancelWebLoadingMaskCallbacks()
@@ -2083,6 +2544,7 @@ class MainActivity : AppCompatActivity() {
         ).firstOrNull { it.isNotBlank() && QrPayloadParser.isOfficialUrl(it) } ?: KeepAliveService.START_URL
         if (webLoadErrorUrl.isNotBlank() && webLoadErrorUrl != target) webLoadErrorRetryAttempt = 0
         webLoadErrorUrl = target
+        updateConversationsConnectionBanner()
         if (webLoadErrorRetryAttempt > 0) {
             Log.w(TAG, "Main-frame load error retry failed: code=$errorCode target=$target desc=${description ?: ""}")
         } else {
@@ -2119,6 +2581,8 @@ class MainActivity : AppCompatActivity() {
                             true
                         )
                     }
+                    // Never stay on the error screen forever: keep retrying with backoff.
+                    scheduleConversationAutoRecover()
                 }
                 is WebLoadErrorDecision.Ignore -> {
                     val currentPhase = webLoadingMachine.phase
@@ -2208,14 +2672,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleWebLoadErrorRetry() {
         cancelWebLoadErrorRetry()
-        val attempt = ++webLoadErrorRetryAttempt
-        val delayMs = when {
-            attempt <= 1 -> 900L
-            attempt == 2 -> 1800L
-            attempt == 3 -> 3500L
-            attempt == 4 -> 6000L
-            else -> 10000L
+        // Offline or in background: do not spin. ConnectionSupervisor / onResume restart it.
+        if (!ConnectionSupervisor.isOnline || !isForeground) {
+            Log.i("AG_CONN", "load-error retry parked online=${ConnectionSupervisor.isOnline} fg=$isForeground")
+            return
         }
+        val attempt = ++webLoadErrorRetryAttempt
+        val delayMs = webLoadErrorBackoff.nextDelayMs()
         val r = Runnable {
             webLoadErrorRetryRunnable = null
             val target = webLoadErrorUrl
@@ -2231,10 +2694,62 @@ class MainActivity : AppCompatActivity() {
         uiHandler.postDelayed(r, delayMs)
     }
 
+    private fun scheduleConversationAutoRecover() {
+        conversationRecoverRunnable?.let { uiHandler.removeCallbacks(it) }
+        conversationRecoverRunnable = null
+        if (!isForeground) return // onResume / network callback resume it
+        val delay = conversationRecoverBackoff.nextDelayMs()
+        Log.i("AG_CONN", "conversation auto-recover in ${delay}ms attempt=${conversationRecoverBackoff.attempt}")
+        val r = Runnable {
+            conversationRecoverRunnable = null
+            if (ConnectionSupervisor.isOnline) resumeStalledConversationLoad()
+        }
+        conversationRecoverRunnable = r
+        uiHandler.postDelayed(r, delay)
+    }
+
+    /** Restarts a conversation load that gave up (error / proxy block) once the network is usable. */
+    private fun resumeStalledConversationLoad() {
+        if (currentMode != ShellMode.CONVERSATION_CARD || !::conversationOverlay.isInitialized || webLoadingToken == 0L) return
+        if (!webLoadingMachine.onNetworkAvailable(SystemClock.uptimeMillis())) return
+        Log.i("AG_CONN", "resuming stalled conversation load")
+        startWebLoadingTick(webLoadingToken)
+        scheduleWebLoadingRetryRun(0L, lastAllowedConversationUrl)
+    }
+
+    private fun onNetworkLost() {
+        if (isFinishing || isDestroyed) return
+        updateConversationsConnectionBanner()
+        if (::conversationOverlay.isInitialized) {
+            conversationOverlay.setNetworkOffline(true)
+        }
+    }
+
+    private fun onNetworkRegained() {
+        if (isFinishing || isDestroyed) return
+        updateConversationsConnectionBanner()
+        if (!conversationsSyncedSinceArm && conversationsSyncWatchdog == null) armConversationsSyncWatchdog()
+        if (::conversationOverlay.isInitialized) {
+            conversationOverlay.setNetworkOffline(false)
+        }
+        conversationRecoverBackoff.reset()
+        webLoadErrorBackoff.reset()
+        BridgeAutoDiscovery.onNetworkChanged(applicationContext)
+        resumeStalledConversationLoad()
+        if (webLoadErrorUrl.isNotBlank() && webLoadErrorRetryRunnable == null &&
+            currentMode != ShellMode.CONVERSATION_CARD) {
+            scheduleWebLoadErrorRetry()
+        }
+    }
+
     private fun onWebTargetReady(key: String) {
         if (!::conversationOverlay.isInitialized) return
         if (webLoadingMaskTargetKey.isNotBlank() && webLoadingMaskTargetKey != key) return
         if (webLoadingMaskTargetKey.isBlank() && !conversationOverlay.isWebLoadingMaskShowing()) return
+        conversationOverlay.onLivePageReady()
+        conversationRecoverBackoff.reset()
+        conversationRecoverRunnable?.let { uiHandler.removeCallbacks(it) }
+        conversationRecoverRunnable = null
         cancelWebLoadingTick()
         cancelWebLoadingRetry()
         webLoadingMaskTimeout?.let { uiHandler.removeCallbacks(it) }
@@ -2253,6 +2768,35 @@ class MainActivity : AppCompatActivity() {
         }
         webLoadingMaskHideRunnable = runnable
         uiHandler.postDelayed(runnable, 60L)
+        scheduleConversationBitmapCapture(webLoadingLastConversationId)
+    }
+
+    private fun scheduleConversationBitmapCapture(conversationId: String) {
+        bitmapCaptureRunnable?.let { uiHandler.removeCallbacks(it) }
+        bitmapCaptureRunnable = null
+        val cid = conversationId.trim()
+        if (cid.isEmpty() || webLoadingLastMode != "conversation") return
+        val r = Runnable {
+            bitmapCaptureRunnable = null
+            captureConversationBitmap(cid)
+        }
+        bitmapCaptureRunnable = r
+        uiHandler.postDelayed(r, 650L)
+    }
+
+    private fun captureConversationBitmap(conversationId: String) {
+        val cid = conversationId.trim()
+        if (cid.isEmpty() || isFinishing || isDestroyed) return
+        if (!::conversationOverlay.isInitialized || !::webCardHost.isInitialized) return
+        if (currentMode != ShellMode.CONVERSATION_CARD) return
+        if (conversationOverlay.visibility != View.VISIBLE) return
+        if (webCardHost.visibility != View.VISIBLE || webCardHost.alpha < 0.99f ||
+            kotlin.math.abs(webCardHost.translationX) > 1f) return
+        if (webReadyTargetKey != normalizeWebTargetKey("conversation", cid)) return
+        if (conversationOverlay.hasNativeCacheVisible() ||
+            conversationOverlay.isWebLoadingMaskShowing() ||
+            conversationOverlay.isSilentStatusVisible()) return
+        ConversationBitmapCache.capture(this, conversationOverlay.messageWebHost(), cid)
     }
 
     private fun currentQueueKey(): String =
@@ -2534,9 +3078,18 @@ class MainActivity : AppCompatActivity() {
         webMainFrameHttpStatus = 0
         var usedCache = false
         if (::conversationOverlay.isInitialized) {
+            bitmapCaptureRunnable?.let { uiHandler.removeCallbacks(it) }
+            bitmapCaptureRunnable = null
+            if (webLoadingLastMode == "conversation" && webLoadingLastConversationId.isNotBlank() &&
+                webLoadingLastConversationId != conversationId) {
+                captureConversationBitmap(webLoadingLastConversationId)
+            }
             runCatching {
-                conversationOverlay.currentLiveSnapshotJson()?.let {
-                    PreloadCacheStore.saveConversationSnapshot(applicationContext, it)
+                conversationOverlay.currentLiveSnapshotJson()?.let { snapJson ->
+                    val appCtx = applicationContext
+                    Thread {
+                        runCatching { PreloadCacheStore.saveConversationSnapshot(appCtx, snapJson) }
+                    }.start()
                 }
             }
             conversationOverlay.setUserFirstName(firstName)
@@ -2548,15 +3101,31 @@ class MainActivity : AppCompatActivity() {
             queueFlushKey = ""
             if (mode == "conversation" && conversationId.isNotBlank()) {
                 val overlayJson = PreloadCacheStore.preloadedOverlayJson(this, conversationId)
-                if (!overlayJson.isNullOrBlank()) {
-                    conversationOverlay.showCachedSnapshot(overlayJson)
+                val cachedBmp = ConversationBitmapCache.get(this, conversationId)
+                if (cachedBmp != null) {
+                    conversationOverlay.showCachedBitmap(cachedBmp, overlayJson)
                     usedCache = true
+                } else if (!overlayJson.isNullOrBlank()) {
+                    // No pixel-exact WebView screenshot yet: apply header meta only and let
+                    // the opaque white mask + bouncing icon cover the loading WebView.
+                    conversationOverlay.applyCachedMetaOnly(overlayJson)
                 }
             }
             // New chat reuses the preloaded welcome view (logo + greeting) immediately; never show the loading mask or icon animation for it.
             // Conversation switches keep the full-screen white mask + bouncing Antigravity icon until the live page is ready.
-            val shouldShowLoadingMask = mode != "newchat" && !skipLoadingMask
-            if (!shouldShowLoadingMask) {
+            // With a cached transcript on screen, load the live page silently behind it: no
+            // white mask / bouncing icon, the reader's position stays where it is. The loading
+            // state machine still runs so hard failures (blocked / signed out) surface.
+            val silent = usedCache && mode != "newchat" && !skipLoadingMask
+            val shouldShowLoadingMask = mode != "newchat" && !skipLoadingMask && !silent
+            if (silent) {
+                cancelWebLoadingMaskCallbacks()
+                webLoadingMaskTargetKey = webTargetKey
+                webLoadingLastErrorText = ""
+                conversationOverlay.beginSilentLoading()
+                webLoadingToken = webLoadingMachine.beginNavigation(webTargetKey, SystemClock.uptimeMillis())
+                startWebLoadingTick(webLoadingToken)
+            } else if (!shouldShowLoadingMask) {
                 cancelWebLoadingTick()
                 cancelWebLoadingRetry()
                 webLoadingMachine.reset()
@@ -2574,6 +3143,7 @@ class MainActivity : AppCompatActivity() {
             syncQueueUi()
             conversationOverlay.visibility = View.VISIBLE
             mountWebViewIn(conversationOverlay.messageWebHost(), true)
+            conversationOverlay.bringCacheOverlayToFront()
             WebViewHolder.get()?.let { wv ->
                 try {
                     wv.onResume()
@@ -2583,6 +3153,8 @@ class MainActivity : AppCompatActivity() {
             }
             if (shouldShowLoadingMask) {
                 conversationOverlay.bringWebLoadingMaskToFront()
+                scheduleWebLoadingMaskTimeout(webTargetKey)
+            } else if (silent) {
                 scheduleWebLoadingMaskTimeout(webTargetKey)
             }
         } else {
@@ -2625,9 +3197,14 @@ class MainActivity : AppCompatActivity() {
         webLoadingMachine.reset()
         webLoadingToken = 0L
         if (::conversationOverlay.isInitialized) {
+            bitmapCaptureRunnable?.let { uiHandler.removeCallbacks(it) }
+            bitmapCaptureRunnable = null
             runCatching {
-                conversationOverlay.currentLiveSnapshotJson()?.let {
-                    PreloadCacheStore.saveConversationSnapshot(applicationContext, it)
+                conversationOverlay.currentLiveSnapshotJson()?.let { snapJson ->
+                    val appCtx = applicationContext
+                    Thread {
+                        runCatching { PreloadCacheStore.saveConversationSnapshot(appCtx, snapJson) }
+                    }.start()
                 }
             }
             conversationOverlay.visibility = View.GONE
@@ -2655,7 +3232,56 @@ class MainActivity : AppCompatActivity() {
 
     private fun hideNativeAutomations() {
         if (::nativeAutomationsView.isInitialized) nativeAutomationsView.visibility = View.GONE
+        if (::nativePluginsView.isInitialized && currentMode != ShellMode.PLUGINS) {
+            nativePluginsView.visibility = View.GONE
+            resetWebViewTopMargin()
+        }
         hideWebTransitionVeil(0L)
+    }
+
+    private fun resetWebViewTopMargin() {
+        val wv = WebViewHolder.get() ?: return
+        val lp = wv.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        if (lp.topMargin != 0) {
+            lp.topMargin = 0
+            wv.layoutParams = lp
+        }
+    }
+
+    private fun applyPluginsMarketplaceLayout(isMarketplace: Boolean, headerHeightPx: Int) {
+        if (currentMode != ShellMode.PLUGINS) return
+        if (isMarketplace) {
+            mountWebViewIn(webContainer, true)
+            val wv = WebViewHolder.get()
+            if (wv != null) {
+                val lp = (wv.layoutParams as? FrameLayout.LayoutParams)
+                    ?: FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                lp.topMargin = headerHeightPx.coerceAtLeast(0)
+                wv.layoutParams = lp
+            }
+            if (::nativePluginsView.isInitialized) {
+                nativePluginsView.bringToFront()
+            }
+            evaluateShellMode("plugins")
+            // Explicitly force navigation to Plugins/Marketplace so stale Automations/Lobby pages never appear.
+            if (!WebViewHolder.postToAppFrame(JSONObject().put("cmd", "openTab").put("tab", "plugins"))) {
+                wv?.evaluateJavascript(
+                    "(function(){try{if(window.__agShellOpenTab)window.__agShellOpenTab('plugins');if(window.__agEnforceMarketView)window.__agEnforceMarketView();}catch(e){}})();",
+                    null
+                )
+            } else {
+                wv?.evaluateJavascript(
+                    "(function(){try{if(window.__agEnforceMarketView)window.__agEnforceMarketView();}catch(e){}})();",
+                    null
+                )
+            }
+        } else {
+            resetWebViewTopMargin()
+            mountWebViewIn(headlessEngineHost, false)
+            if (::nativePluginsView.isInitialized) {
+                nativePluginsView.bringToFront()
+            }
+        }
     }
 
     private fun requestAutomationsHarvest(delayMs: Long = 0L) {
@@ -2927,6 +3553,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     lastAllowedConversationUrl = current.orEmpty()
                 }
+                // New document: the previous page's frame proxies are dead (see postToAppFrame).
+                WebViewHolder.resetFrameProxies()
                 WebViewHolder.updateKnownUrl(current)
                 Log.i("AG_PERF", "PageStarted")
                 if (!isAntigravityHost(current)) {
@@ -3065,14 +3693,27 @@ class MainActivity : AppCompatActivity() {
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                 Log.w(TAG, "AG_PERF RenderProcessGone didCrash=${detail?.didCrash() ?: false}")
-                if (view == null) return false
+                // Always return true: returning false lets Android kill the whole app process.
+                if (view == null) return true
+                if (isDestroyed || isFinishing) {
+                    // Never rebuild into a dead Activity (leak + invisible WebView).
+                    WebViewHolder.recreateHeadless()
+                    return true
+                }
                 return try {
                     val previewEnabled = AppPrefs.isSnapshotPreviewEnabled(this@MainActivity)
                     snapshotSessionActive = previewEnabled
                     if (previewEnabled) {
-                        val local = ChatSnapshotStore.load(this@MainActivity)
-                        local?.let { showSnapshotOverlay(it) }
-                        maybeFetchRemoteSnapshot(WebViewHolder.lastOfficialUrl, local)
+                        // Snapshot file can be up to 16 MB: read/parse off the UI thread.
+                        val appCtx = applicationContext
+                        Thread({
+                            val local = ChatSnapshotStore.load(appCtx)
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed || !snapshotSessionActive) return@runOnUiThread
+                                local?.let { showSnapshotOverlay(it) }
+                                maybeFetchRemoteSnapshot(WebViewHolder.lastOfficialUrl, local)
+                            }
+                        }, "snapshot-load").apply { isDaemon = true }.start()
                     }
                     val rebuilt = WebViewHolder.recreateAfterRenderProcessGone(
                         this@MainActivity,
@@ -3087,7 +3728,8 @@ class MainActivity : AppCompatActivity() {
                     true
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to recreate WebView after renderer exit", e)
-                    false
+                    WebViewHolder.recreateHeadless()
+                    true
                 }
             }
         }
@@ -3223,6 +3865,7 @@ class MainActivity : AppCompatActivity() {
         if (view == null) return
         injectPatchCss(view)
         evaluateAssetJs(view, "keepalive_inject.js")
+        evaluateAssetJs(view, "instances_tap.js")
         evaluateAssetJs(view, "snapshot_extract.js")
         evaluateAssetJs(view, "shell_ui.js")
         evaluateAssetJs(view, "web_dialog_bridge.js")
@@ -3376,6 +4019,10 @@ class MainActivity : AppCompatActivity() {
                     postCloseOAuthPopup()
                 }
             }
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                postCloseOAuthPopup()
+                return true
+            }
         }
         child.webChromeClient = object : WebChromeClient() {
             override fun onCloseWindow(window: WebView?) {
@@ -3526,10 +4173,34 @@ class MainActivity : AppCompatActivity() {
         val target = candidates.map { it.trim() }
             .firstOrNull { it.isNotBlank() && it != current && isAllowedConversationWebUrl(it) }
             ?: return
+        // Loop guard: if the allowed URL keeps redirecting to a rejected URL (e.g. expired
+        // session -> other /c/ or /r/), stop after 3 restores per target in 30 s and surface
+        // a recoverable error instead of reloading forever.
+        val now = SystemClock.uptimeMillis()
+        if (target != restoreGuardTarget || now - restoreGuardWindowStart > 30_000L) {
+            restoreGuardTarget = target
+            restoreGuardWindowStart = now
+            restoreGuardCount = 0
+        }
+        if (++restoreGuardCount > 3) {
+            Log.w(TAG, "Restore loop detected for $target; giving up")
+            if (currentMode == ShellMode.CONVERSATION_CARD && ::conversationOverlay.isInitialized) {
+                conversationOverlay.renderLoadingMaskPhase(
+                    WebLoadingPhase.ERROR_RECOVERABLE,
+                    "会话页面反复跳转，可能登录已过期或会话不可用",
+                    true
+                )
+            }
+            return
+        }
         try { WebViewHolder.get()?.stopLoading() } catch (_: Exception) {}
         Log.w(TAG, "Restoring allowed conversation page: $target")
         WebViewHolder.loadUrl(target)
     }
+
+    private var restoreGuardTarget = ""
+    private var restoreGuardWindowStart = 0L
+    private var restoreGuardCount = 0
 
     // ---- Official QR pairing -------------------------------------------------
 
@@ -3859,7 +4530,7 @@ class MainActivity : AppCompatActivity() {
             meowView.visibility = View.GONE
             meowView.setPageActive(false)
         }
-        navBar.visibility = View.VISIBLE
+        showNavBarAnimated()
         baseLayer.onShowConversationsStatic()
         cardBackButton.visibility = View.GONE
         webCardHost.swipeEnabled = false
@@ -3867,6 +4538,7 @@ class MainActivity : AppCompatActivity() {
             webCardHost.animate().cancel()
             val width = webCardHost.width.coerceAtLeast(1).toFloat()
             webCardHost.animate()
+                .withLayer()
                 .translationX(width)
                 .alpha(0f)
                 .setDuration(200L)
@@ -3876,6 +4548,7 @@ class MainActivity : AppCompatActivity() {
         }
         webCardHost.animate().cancel()
         webCardHost.translationX = 0f
+        webCardHost.translationY = 0f
         webCardHost.alpha = 1f
         webCardHost.visibility = View.GONE
         updateWebInsets()
@@ -3928,10 +4601,15 @@ class MainActivity : AppCompatActivity() {
         navBar.visibility = View.GONE
         navBar.alpha = 1f
         navBar.setInteractionEnabled(true)
+        if (::sharedBottomFog.isInitialized) {
+            sharedBottomFog.visibility = View.GONE
+            sharedBottomFog.alpha = 1f
+        }
         cardBackButton.visibility = View.GONE
         if (::chatTopBar.isInitialized) chatTopBar.visibility = View.GONE
         webCardHost.animate().cancel()
         webCardHost.translationX = 0f
+        webCardHost.translationY = 0f
         webCardHost.alpha = 1f
         webCardHost.visibility = View.GONE
         webCardHost.swipeEnabled = false
@@ -3970,6 +4648,7 @@ class MainActivity : AppCompatActivity() {
         if (::chatTopBar.isInitialized) chatTopBar.visibility = View.GONE
         webCardHost.animate().cancel()
         webCardHost.translationX = 0f
+        webCardHost.translationY = 0f
         webCardHost.alpha = 1f
         webCardHost.visibility = View.GONE
         webCardHost.swipeEnabled = false
@@ -3978,7 +4657,7 @@ class MainActivity : AppCompatActivity() {
         evaluateShellMode("plain")
     }
 
-    private fun openNewChatCard() {
+    private fun openNewChatCard(coldStart: Boolean = false) {
         cancelNewChatFallback()
         captureCurrentWebPageSnapshot()
         hidePreloadedTabs()
@@ -4005,7 +4684,7 @@ class MainActivity : AppCompatActivity() {
         fromSettings = false
         pendingSettingsCard = false
         settingsSheetConfirmedVisible = false
-        navBar.visibility = View.GONE
+        hideNavBarAnimated()
         cardBackButton.visibility = View.GONE
         if (::chatTopBar.isInitialized) {
             chatTopBar.visibility = View.VISIBLE
@@ -4013,9 +4692,23 @@ class MainActivity : AppCompatActivity() {
         }
         webCardHost.animate().cancel()
         webCardHost.translationX = 0f
-        webCardHost.alpha = 1f
         webCardHost.swipeEnabled = true
-        webCardHost.visibility = View.VISIBLE
+        if (coldStart) {
+            webCardHost.translationY = 0f
+            webCardHost.alpha = 1f
+            webCardHost.visibility = View.VISIBLE
+        } else {
+            val slideH = (webCardHost.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels).toFloat()
+            webCardHost.translationY = slideH
+            webCardHost.alpha = 1f
+            webCardHost.visibility = View.VISIBLE
+            webCardHost.animate()
+                .withLayer()
+                .translationY(0f)
+                .setDuration(260L)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(1.8f))
+                .start()
+        }
         if (!liveNewChatReady) {
             if (WebViewHolder.isOfficialPage() && WebViewHolder.postToAppFrame(JSONObject().put("cmd", "openNewChat"))) {
                 // Instant SPA transition inside the live iframe — zero reconnect/reload!
@@ -4046,6 +4739,11 @@ class MainActivity : AppCompatActivity() {
         evaluateShellMode("newchat")
         syncUserToJs()
         showNativeConversation("newchat", "", skipLoadingMask = true)
+        if (coldStart && ::conversationOverlay.isInitialized) {
+            conversationOverlay.playColdStartReveal(if (::chatTopBar.isInitialized) chatTopBar else null)
+        } else if (::chatTopBar.isInitialized) {
+            chatTopBar.alpha = 1f
+        }
     }
 
     private fun updateConversationsPullAura(pullPx: Float, progress: Float) {
@@ -4086,7 +4784,7 @@ class MainActivity : AppCompatActivity() {
         fromSettings = false
         pendingSettingsCard = false
         settingsSheetConfirmedVisible = false
-        navBar.visibility = View.GONE
+        hideNavBarAnimated()
         cardBackButton.visibility = View.GONE
         if (::chatTopBar.isInitialized) {
             chatTopBar.visibility = View.VISIBLE
@@ -4110,6 +4808,7 @@ class MainActivity : AppCompatActivity() {
         pendingOpenConversationUrl = if (alreadyOnTarget) null else directConversationUrl.takeIf { it.isNotBlank() }
         webCardHost.visibility = View.VISIBLE
         webCardHost.animate()
+            .withLayer()
             .translationX(0f)
             .alpha(1f)
             .setDuration(220L)
@@ -4189,7 +4888,8 @@ class MainActivity : AppCompatActivity() {
         settingsFallbackRunnable = null
         navBar.selectedTab = tab
         baseLayer.visibility = View.INVISIBLE
-        navBar.visibility = View.VISIBLE
+        if (::sharedBottomFog.isInitialized) sharedBottomFog.visibility = View.VISIBLE
+        showNavBarAnimated()
         baseLayer.onOtherTabStatic()
         cardBackButton.visibility = View.GONE
         if (::chatTopBar.isInitialized) chatTopBar.visibility = View.GONE
@@ -4201,8 +4901,15 @@ class MainActivity : AppCompatActivity() {
         pendingTargetConversationId = ""
         leaveNativeConversation()
         if (mode == ShellMode.PLUGINS) {
-            mountWebViewIn(webContainer, true)
+            val isMkt = ::nativePluginsView.isInitialized && nativePluginsView.isMarketplaceActive()
+            if (isMkt) {
+                mountWebViewIn(webContainer, true)
+            } else {
+                resetWebViewTopMargin()
+                mountWebViewIn(headlessEngineHost, false)
+            }
         } else {
+            resetWebViewTopMargin()
             mountWebViewIn(headlessEngineHost, false)
         }
         val alreadyOnTarget = activeWebCacheKey == tabName && (
@@ -4224,9 +4931,15 @@ class MainActivity : AppCompatActivity() {
             }
             hideWebTransitionVeil(0L)
         } else {
-            hideNativeAutomations()
+            if (::nativeAutomationsView.isInitialized) nativeAutomationsView.visibility = View.GONE
             hidePreloadedTabs()
-            if (!alreadyOnTarget) showWebTransitionVeil(tabName, 0L) else hideWebTransitionVeil(0L)
+            if (::nativePluginsView.isInitialized) {
+                nativePluginsView.palette = ShellPalette.of(false)
+                nativePluginsView.visibility = View.VISIBLE
+                nativePluginsView.bringToFront()
+                nativePluginsView.onShown()
+            }
+            hideWebTransitionVeil(0L)
         }
         webCardHost.visibility = View.VISIBLE
         activeWebCacheKey = tabName
@@ -4322,6 +5035,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleCardClosedBySwipe() {
         webCardHost.animate().cancel()
         webCardHost.translationX = 0f
+        webCardHost.translationY = 0f
         webCardHost.alpha = 1f
         webCardHost.visibility = View.GONE
         webCardHost.swipeEnabled = false
@@ -4375,13 +5089,95 @@ class MainActivity : AppCompatActivity() {
             sv.onOpenDataStorage = { openDataStorageSubpage() }
             settingsRootView = sv
         }
+        if (::conversationOverlay.isInitialized) {
+            view.setProjects(conversationOverlay.currentProjectLabels())
+        }
         pushSubpage(view)
     }
 
     private fun openDataStorageSubpage() {
-        val view = dataStorageView ?: DataStorageSettingsView(this).also { dataStorageView = it }
+        val view = dataStorageView ?: DataStorageSettingsView(this).also {
+            dataStorageView = it
+            it.onDomDumpRequested = { requestDomDump() }
+        }
         view.refreshAll()
         pushSubpage(view)
+    }
+
+    // ---- Computer switching (official ListInstances via instances_tap.js) ----
+
+    private fun currentInstanceIdFromUrl(): String {
+        val url = WebViewHolder.currentUrl().ifBlank { WebViewHolder.lastOfficialUrl }
+        return INSTANCE_ROUTE.find(url)?.groupValues?.getOrNull(1).orEmpty()
+    }
+
+    private fun applyRemoteInstances(raw: String) {
+        val list = try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optString("id").trim()
+                if (!INSTANCE_ID.matches(id)) return@mapNotNull null
+                // status 1 = online on 2.43.1 (observed); anything else shown as offline.
+                ConversationsView.RemoteInstance(id, o.optString("name").trim(), o.optInt("status", -1) == 1)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "instances parse failed", e)
+            return
+        }
+        conversationsView.setInstances(list, currentInstanceIdFromUrl())
+        if (::nativePluginsView.isInitialized) {
+            nativePluginsView.setRemoteInstances(list)
+        }
+    }
+
+    /**
+     * A computer was picked in the list pill. The Remote Agents app (/remote) already lists every
+     * computer's conversations, so no navigation is needed: the list filters, and new chats default
+     * to that computer (onComputerChosen). /r/<id> is a different app (Remote Control, inside a
+     * usercontent iframe), so the WebView only leaves it when it is stuck there.
+     */
+    private fun switchToInstance(id: String) {
+        if (!INSTANCE_ID.matches(id)) return
+        conversationsView.setCurrentInstance(id)
+        if (REMOTE_CONTROL_URL.containsMatchIn(WebViewHolder.lastKnownMainUrl)) {
+            lastAllowedConversationUrl = ""
+            pendingOpenConversationUrl = null
+            WebViewHolder.loadUrl(KeepAliveService.START_URL)
+        }
+    }
+
+    // ---- Debug: DOM export ----
+
+    private fun requestDomDump() {
+        val wv = WebViewHolder.get()
+        if (wv == null || !WebViewHolder.isOfficialPage()) {
+            Toast.makeText(this, R.string.dom_dump_failed, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val reason = JSONObject.quote("manual:" + currentMode.name.lowercase())
+        wv.evaluateJavascript("(function(){try{return window.__agDomDump?window.__agDomDump($reason):-1;}catch(e){return -1;}})()") { result ->
+            if (result == null || result.trim() == "-1" || result.trim() == "null") {
+                Toast.makeText(this, R.string.dom_dump_failed, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun saveDomDump(data: String, fromSubFrame: Boolean) {
+        val app = applicationContext
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+        val name = "ag-dom-$stamp-${if (fromSubFrame) "app" else "outer"}.json"
+        Thread({
+            val entry = FileDownloadManager.saveToPublicDownloads(app, name, "application/json", data.toByteArray(Charsets.UTF_8))
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (entry != null) {
+                    Toast.makeText(this, getString(R.string.dom_dump_saved, entry.relativePath + entry.displayName), Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this, R.string.dom_dump_failed, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }, "dom-dump-save").start()
     }
 
     private fun openOfficialSettingsSection(section: String) {
@@ -4406,12 +5202,67 @@ class MainActivity : AppCompatActivity() {
                     openTerminalWithAuth()
                 }
                 override fun onThemeChanged(mode: String) {
-                    AppPrefs.saveTheme(this@MainActivity, false, Color.WHITE)
-                    applyWebTheme(false, Color.WHITE)
+                    val dark = mode.equals("Dark", ignoreCase = true)
+                    AppPrefs.saveTheme(this@MainActivity, dark, if (dark) 0xFF131314.toInt() else Color.WHITE)
+                    applyWebTheme(dark, if (dark) 0xFF131314.toInt() else Color.WHITE)
+                }
+                override fun onAppearanceChanged(fontSize: String, contrast: String, font: String) {
+                    val wv = WebViewHolder.get() ?: return
+                    val safeSize = fontSize.replace("'", "")
+                    val safeFont = font.replace("'", "")
+                    val js = "(function(){try{" +
+                        "document.documentElement.style.fontSize='$safeSize';" +
+                        "if('$safeFont'!=='System'){document.documentElement.style.setProperty('--ag-font-family','$safeFont');}" +
+                        "document.documentElement.setAttribute('data-ag-contrast','$contrast');" +
+                        "}catch(e){}})();"
+                    wv.evaluateJavascript(js, null)
+                }
+                override fun onOpenUsagePopup() {
+                    showNativeUsagePopup()
+                }
+                override fun onApplyPcSetting(section: String, label: String, controlType: String, value: String) {
+                    WebViewHolder.postToAppFrame(
+                        JSONObject()
+                            .put("cmd", "applyOfficialSetting")
+                            .put("section", section)
+                            .put("label", label)
+                            .put("controlType", controlType)
+                            .put("value", value)
+                    )
+                }
+                override fun onFetchUsageJson(onResult: (String?) -> Unit) {
+                    BridgeClient.requestUsage(this@MainActivity) { json ->
+                        onResult(json)
+                    }
                 }
             }
         )
         pushSubpage(detail)
+    }
+
+    /** Opens an official PC Antigravity settings section directly inside the live WebView sheet. */
+    private fun openLiveWebSettingsSection(sectionName: String) {
+        closeAllSubpages()
+        currentMode = ShellMode.SETTINGS
+        fromSettings = true
+        pendingSettingsCard = true
+        hideNavBarAnimated()
+        if (::chatTopBar.isInitialized) chatTopBar.visibility = View.GONE
+        cardBackButton.visibility = View.VISIBLE
+        cardBackButton.bringToFront()
+        webCardHost.animate().cancel()
+        webCardHost.translationX = 0f
+        webCardHost.translationY = 0f
+        webCardHost.alpha = 1f
+        webCardHost.swipeEnabled = true
+        webCardHost.visibility = View.VISIBLE
+        mountWebViewIn(webContainer, true)
+        evaluateShellMode("settings")
+        WebViewHolder.postToAppFrame(
+            JSONObject()
+                .put("cmd", "openSettingsSection")
+                .put("section", sectionName)
+        )
     }
 
     private fun openAppNotificationSystemSettings() {
@@ -4583,7 +5434,14 @@ class MainActivity : AppCompatActivity() {
         evaluateShellMode(targetMode)
     }
 
+    private fun openUiPluginPanel(entry: NativePluginsView.UiPluginEntry) {
+        if (!::uiPluginPanelView.isInitialized) return
+        uiPluginPanelView.setTopContentInset(insetTop)
+        uiPluginPanelView.open(entry)
+    }
+
     private fun handleBackPressed() {
+        if (::uiPluginPanelView.isInitialized && uiPluginPanelView.close()) return
         if (::webDialogController.isInitialized && webDialogController.dismissIfShowing()) return
         if (::conversationsView.isInitialized && conversationsView.dismissLongPressMenu()) return
         if (::conversationSidePanel.isInitialized && conversationSidePanel.visibility == View.VISIBLE) {
@@ -4628,7 +5486,8 @@ class MainActivity : AppCompatActivity() {
         }
         if (currentMode == ShellMode.AUTOMATIONS || currentMode == ShellMode.PLUGINS) {
             if (currentMode == ShellMode.PLUGINS) {
-                // Plugins keeps the official webpage; system back intentionally does nothing.
+                if (::nativePluginsView.isInitialized && nativePluginsView.back()) return
+                showConversationsScreen()
                 return
             }
             if (::nativeAutomationsView.isInitialized && nativeAutomationsView.back()) return
@@ -4645,11 +5504,75 @@ class MainActivity : AppCompatActivity() {
         settingsFallbackRunnable = null
     }
 
+    private val accountPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val pickedEmail = if (result.resultCode == android.app.Activity.RESULT_OK) {
+                result.data?.getStringExtra(android.accounts.AccountManager.KEY_ACCOUNT_NAME)?.trim().orEmpty()
+            } else ""
+            if (pickedEmail.isNotEmpty()) {
+                val existing = AccountRegistry.findByEmail(this, pickedEmail)
+                if (existing != null) {
+                    switchAccount(existing.id)
+                    return@registerForActivityResult
+                }
+            }
+            openIsolatedAddAccountPopup(prefillEmail = pickedEmail.ifEmpty { null })
+        }
+
     private fun handleAddAccount() {
-        openAccountPopup("https://accounts.google.com/AddSession?hl=en&continue=https%3A%2F%2Fantigravity.google.com%2F")
+        if (!AccountRegistry.isMultiProfileSupported()) {
+            Toast.makeText(this, "Please update Android System WebView (119+) for multi-account support", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val intent = android.accounts.AccountManager.newChooseAccountIntent(
+                null,
+                null,
+                arrayOf("com.google"),
+                null,
+                null,
+                null,
+                null
+            )
+            accountPickerLauncher.launch(intent)
+        } catch (_: Exception) {
+            openIsolatedAddAccountPopup(prefillEmail = null)
+        }
+    }
+
+    private fun confirmRemoveAccount(slot: AccountSlot) {
+        ShellDialog.showConfirm(
+            context = this,
+            palette = ShellPalette.of(currentDark),
+            title = "Remove Account",
+            message = "Remove ${slot.email.ifBlank { slot.displayName() }} and its isolated local data? Other accounts will not be affected.",
+            positiveLabel = "Remove",
+            negativeLabel = getString(R.string.action_cancel),
+            isDestructive = true
+        ) {
+            val wasActive = slot.id == WebViewHolder.activeAccountId
+            WebViewHolder.destroySession(slot.id)
+            val next = AccountRegistry.removeAccount(this, slot.id)
+            if (wasActive) {
+                switchAccount(next.id)
+            } else if (::profileView.isInitialized) {
+                profileView.refreshAccountList()
+            }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            WebViewHolder.evictBackgroundSessions(keepInactiveCount = 0)
+        } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            WebViewHolder.evictBackgroundSessions(keepInactiveCount = 1)
+        }
     }
 
     private fun confirmSignOut() {
+        val currentId = WebViewHolder.activeAccountId
+        val currentSlot = AccountRegistry.activeSlot(this)
         ShellDialog.showConfirm(
             context = this,
             palette = ShellPalette.of(currentDark),
@@ -4659,14 +5582,24 @@ class MainActivity : AppCompatActivity() {
             negativeLabel = getString(R.string.action_cancel),
             isDestructive = true
         ) {
-            try {
-                android.webkit.CookieManager.getInstance().removeAllCookies(null)
-                android.webkit.CookieManager.getInstance().flush()
-            } catch (_: Exception) {
+            val appCtx = applicationContext
+            val isDefault = currentSlot.profileName == AccountRegistry.DEFAULT_PROFILE_NAME
+            val profile = if (!isDefault && AccountRegistry.isMultiProfileSupported()) {
+                runCatching { androidx.webkit.ProfileStore.getInstance().getProfile(currentSlot.profileName) }.getOrNull()
+            } else null
+            try { (profile?.webStorage ?: android.webkit.WebStorage.getInstance()).deleteAllData() } catch (_: Exception) {}
+            ShellCache.clear(this, currentId)
+            ConversationBitmapCache.clearAccount(this, currentId)
+            OutboxStore.clear(this, currentId)
+            WebViewHolder.destroySession(currentId)
+            val nextSlot = AccountRegistry.removeAccount(this, currentId)
+            if (nextSlot.id != currentId) {
+                switchAccount(nextSlot.id)
+                return@showConfirm
             }
-            ShellCache.clear(this)
             conversationsView.setConversations(emptyList())
             profileView.applyProfileJson("{\"signedOut\":true}")
+            profileView.refreshAccountList()
             firstName = ""
             profileEmail = ""
             headerAvatarBitmap = null
@@ -4674,9 +5607,23 @@ class MainActivity : AppCompatActivity() {
             conversationsView.updateProfileAvatar(null, null, null)
             navBar.setAvatarBitmap(null)
             syncProfileMembership("{\"signedOut\":true}")
-            WebViewHolder.get()?.clearCache(true)
-            WebViewHolder.loadUrl(KeepAliveService.START_URL)
-            openNewChatCard()
+            val reload = {
+                if (!isFinishing && !isDestroyed) {
+                    WebViewHolder.init(appCtx)
+                    WebViewHolder.attachToActivity(this, webContainer)
+                    WebViewHolder.loadUrl(KeepAliveService.START_URL)
+                    openNewChatCard()
+                }
+            }
+            try {
+                val cm = profile?.cookieManager ?: android.webkit.CookieManager.getInstance()
+                cm.removeAllCookies { _ ->
+                    try { cm.flush() } catch (_: Exception) {}
+                    runOnUiThread { reload() }
+                }
+            } catch (_: Exception) {
+                reload()
+            }
         }
     }
 
@@ -5854,6 +6801,20 @@ class MainActivity : AppCompatActivity() {
         nativeMenuRequestedAt = 0L
         val models = mergedNativeModels()
         if (models.isEmpty()) return
+        if (::chatModelArrow.isInitialized) {
+            chatModelArrow.animate().cancel()
+            chatModelArrow.animate().rotation(180f).setDuration(160L).start()
+        }
+        NativeModelMenu.onAllDismissed = {
+            if (::chatModelArrow.isInitialized) {
+                chatModelArrow.post {
+                    if (!NativeModelMenu.isShowing()) {
+                        chatModelArrow.animate().cancel()
+                        chatModelArrow.animate().rotation(0f).setDuration(160L).start()
+                    }
+                }
+            }
+        }
         NativeModelMenu.showModelMenu(
             this,
             chatModelPill,
@@ -6381,14 +7342,86 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun chatTopBarGradient(isDark: Boolean): GradientDrawable {
-        // Fully opaque at the very top, gradually more transparent downward.
-        val colors = if (isDark) {
-            intArrayOf(0xFF131314.toInt(), 0xE6131314.toInt(), 0x80131314.toInt(), 0x00131314)
-        } else {
-            intArrayOf(0xFFFFFFFF.toInt(), 0xE6FFFFFF.toInt(), 0x80FFFFFF.toInt(), 0x00FFFFFF)
+    private fun showNavBarAnimated() {
+        if (!::navBar.isInitialized) return
+        if (::sharedBottomFog.isInitialized) {
+            sharedBottomFog.visibility = if (currentTab == ShellTab.MEOW) View.GONE else View.VISIBLE
         }
+        if (navBarShown && navBar.visibility == View.VISIBLE) return
+        navBarShown = true
+        navBar.animate().cancel()
+        navBar.alpha = 1f
+        navBar.translationY = (dp(108) + insetBarsBottom).toFloat()
+        navBar.visibility = View.VISIBLE
+        navBar.animate()
+            .withLayer()
+            .translationY(0f)
+            .setDuration(260L)
+            .setInterpolator(android.view.animation.OvershootInterpolator(0.85f))
+            .start()
+    }
+
+    private fun hideNavBarAnimated() {
+        if (!::navBar.isInitialized) return
+        if (::sharedBottomFog.isInitialized) {
+            sharedBottomFog.visibility = View.GONE
+        }
+        if (!navBarShown && navBar.visibility != View.VISIBLE) return
+        navBarShown = false
+        navBar.animate().cancel()
+        navBar.animate()
+            .withLayer()
+            .translationY((dp(108) + insetBarsBottom).toFloat())
+            .setDuration(150L)
+            .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+            .withEndAction {
+                if (!navBarShown) {
+                    navBar.visibility = View.GONE
+                    navBar.translationY = 0f
+                }
+            }
+            .start()
+    }
+
+    private fun bottomFogGradient(isDark: Boolean): GradientDrawable {
+        val base = if (isDark) 0x00131314 else 0x00FFFFFF
+        val colors = intArrayOf(
+            base,
+            (0x26 shl 24) or base,
+            (0x6B shl 24) or base,
+            (0xC2 shl 24) or base,
+            (0xFF shl 24) or base
+        )
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors)
+    }
+
+    private fun chatTopBarGradient(isDark: Boolean): android.graphics.drawable.Drawable {
+        // Lighter, more transparent top mist starting at y=0 so text softly peeks through.
+        val base = if (isDark) 0x00131314 else 0x00FFFFFF
+        val colors = intArrayOf(
+            (0xB8 shl 24) or base,
+            (0x7A shl 24) or base,
+            (0x2E shl 24) or base,
+            (0x0A shl 24) or base,
+            base
+        )
+        val stops = floatArrayOf(0f, 0.22f, 0.52f, 0.78f, 1f)
+        return object : android.graphics.drawable.Drawable() {
+            private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            override fun draw(canvas: android.graphics.Canvas) {
+                val b = bounds
+                if (b.width() <= 0 || b.height() <= 0) return
+                paint.shader = android.graphics.LinearGradient(
+                    0f, b.top.toFloat(), 0f, b.bottom.toFloat(),
+                    colors, stops, android.graphics.Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(b, paint)
+            }
+            override fun setAlpha(alpha: Int) { paint.alpha = alpha; invalidateSelf() }
+            override fun setColorFilter(cf: android.graphics.ColorFilter?) { paint.colorFilter = cf; invalidateSelf() }
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
     }
 
     private fun formatModelPillLabel(raw: String): CharSequence {
@@ -6708,6 +7741,10 @@ class MainActivity : AppCompatActivity() {
                 CookieManager.getInstance().flush()
                 if (isAntigravityHost(u ?: view?.url)) postCloseOAuthPopup()
             }
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                postCloseOAuthPopup()
+                return true
+            }
         }
         child.webChromeClient = object : WebChromeClient() {
             override fun onCloseWindow(window: WebView?) { postCloseOAuthPopup() }
@@ -6724,20 +7761,251 @@ class MainActivity : AppCompatActivity() {
         oauthOverlay = overlay; oauthWebView = child
         updateSystemBarIcons()
     }
-    private fun switchAccount(email: String) {
-        val store = MultiAccountStore(this)
-        store.setActive(email)
-        val account = store.active() ?: return
-        val cached = JSONObject().apply {
-            put("signedIn", true); put("email", account.email); put("name", account.name)
-            put("avatarUrl", account.avatarUrl); put("plan", account.plan)
-        }.toString()
-        ShellCache.saveProfile(this, cached)
-        if (::profileView.isInitialized) profileView.applyProfileJson(cached)
-        syncProfileMembership(cached)
-        updateFirstNameFromProfile(cached)
-        val url = "https://accounts.google.com/AccountChooser?Email=" + Uri.encode(account.email) + "&continue=https%3A%2F%2Fantigravity.google.com%2F"
-        openAccountPopup(url)
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun openIsolatedAddAccountPopup(prefillEmail: String?) {
+        closeOAuthPopup(refreshMain = false)
+        val newSlotId = AccountRegistry.newSlotId()
+        val profileName = newSlotId
+        var completed = false
+
+        val overlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundColor(Color.WHITE)
+            setPadding(insetLeft, insetTop, insetRight, maxOf(insetBarsBottom, imeBottom))
+        }
+        val child = WebView(this)
+        if (AccountRegistry.isMultiProfileSupported()) {
+            try {
+                androidx.webkit.WebViewCompat.setProfile(child, profileName)
+            } catch (e: Exception) {
+                Log.e(TAG, "Add-account setProfile($profileName) failed", e)
+            }
+        }
+        child.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+            topMargin = dp(48)
+        }
+        child.setBackgroundColor(Color.WHITE)
+        child.isFocusable = true
+        child.isFocusableInTouchMode = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            child.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+        }
+        child.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = true
+            userAgentString = AccountRegistry.resolveChromeMobileUserAgent(this@MainActivity)
+        }
+        val profileCm = runCatching {
+            androidx.webkit.ProfileStore.getInstance().getProfile(profileName)?.cookieManager
+        }.getOrNull() ?: CookieManager.getInstance()
+        profileCm.setAcceptCookie(true)
+        profileCm.setAcceptThirdPartyCookies(child, true)
+
+        fun finishCancel() {
+            if (!completed) {
+                AccountRegistry.deleteProfileData(this@MainActivity, newSlotId, profileName)
+            }
+            closeOAuthPopup(refreshMain = false)
+        }
+
+        child.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, u: String?) {
+                super.onPageFinished(view, u)
+                runCatching { profileCm.flush() }
+                val urlNow = u ?: view?.url
+                if (!completed && isAntigravityHost(urlNow)) {
+                    completed = true
+                    AccountRegistry.createOrUpdateSlot(
+                        context = this@MainActivity,
+                        id = newSlotId,
+                        profileName = profileName,
+                        email = prefillEmail.orEmpty(),
+                        makeActive = true
+                    )
+                    rootContainer.post {
+                        closeOAuthPopup(refreshMain = false)
+                        switchAccount(newSlotId)
+                    }
+                }
+            }
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                rootContainer.post { finishCancel() }
+                return true
+            }
+        }
+        child.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                val sub = WebView(this@MainActivity)
+                if (AccountRegistry.isMultiProfileSupported()) {
+                    runCatching { androidx.webkit.WebViewCompat.setProfile(sub, profileName) }
+                }
+                sub.settings.apply {
+                    javaScriptEnabled = true; domStorageEnabled = true; databaseEnabled = true
+                    userAgentString = AccountRegistry.resolveChromeMobileUserAgent(this@MainActivity)
+                }
+                profileCm.setAcceptThirdPartyCookies(sub, true)
+                sub.webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(v: WebView?, u: String?) {
+                        runCatching { profileCm.flush() }
+                    }
+                }
+                transport.webView = sub
+                resultMsg.sendToTarget()
+                return true
+            }
+            override fun onCloseWindow(window: WebView?) {
+                rootContainer.post { finishCancel() }
+            }
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(16), dp(4), dp(12), dp(4))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48), Gravity.TOP)
+        }
+        topBar.addView(TextView(this).apply {
+            text = if (!prefillEmail.isNullOrBlank()) "Sign in · $prefillEmail" else "Add Account (Isolated)"
+            setTextColor(0xFF1F1F1F.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = ShellFonts.medium(this@MainActivity)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val afm = getSystemService(android.view.autofill.AutofillManager::class.java)
+            if (afm != null && !afm.hasEnabledAutofillServices()) {
+                topBar.addView(TextView(this).apply {
+                    text = "Autofill"
+                    setTextColor(0xFF1A73E8.toInt())
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    setOnClickListener {
+                        runCatching {
+                            startActivity(Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE).apply {
+                                data = Uri.parse("package:$packageName")
+                            })
+                        }
+                    }
+                })
+            }
+        }
+        topBar.addView(TextView(this).apply {
+            text = "✕"
+            setTextColor(0xFF444746.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener { finishCancel() }
+        })
+
+        val loginUrl = if (!prefillEmail.isNullOrBlank()) {
+            "https://accounts.google.com/ServiceLogin?Email=" + Uri.encode(prefillEmail) + "&continue=https%3A%2F%2Fantigravity.google.com%2F"
+        } else {
+            KeepAliveService.START_URL
+        }
+        child.loadUrl(loginUrl)
+        overlay.addView(child)
+        overlay.addView(topBar)
+        overlayContainer.addView(overlay)
+        oauthOverlay = overlay
+        oauthWebView = child
+        updateSystemBarIcons()
+    }
+
+    private var switchBannerView: TextView? = null
+    private var switchBannerHideRunnable: Runnable? = null
+
+    private fun showAccountSwitchBanner(displayName: String) {
+        switchBannerHideRunnable?.let { uiHandler.removeCallbacks(it) }
+        switchBannerView?.let { old ->
+            old.animate().cancel()
+            (old.parent as? ViewGroup)?.removeView(old)
+        }
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(20).toFloat()
+            setColor(Color.WHITE)
+            setStroke(dp(1), 0x1F000000)
+        }
+        val banner = TextView(this).apply {
+            text = "Switched to $displayName"
+            setTextColor(0xFF1F1F1F.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = ShellFonts.medium(this@MainActivity)
+            gravity = Gravity.CENTER
+            background = bg
+            elevation = dp(6).toFloat()
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            alpha = 0f
+            translationY = dp(10).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = insetBarsBottom + dp(92)
+            }
+        }
+        overlayContainer.addView(banner)
+        switchBannerView = banner
+        banner.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(180L)
+            .start()
+        val hide = Runnable {
+            banner.animate()
+                .alpha(0f)
+                .translationY(dp(6).toFloat())
+                .setDuration(220L)
+                .withEndAction {
+                    (banner.parent as? ViewGroup)?.removeView(banner)
+                    if (switchBannerView === banner) switchBannerView = null
+                }
+                .start()
+        }
+        switchBannerHideRunnable = hide
+        uiHandler.postDelayed(hide, 1500L)
+    }
+
+    private fun switchAccount(accountIdOrEmail: String) {
+        val target = AccountRegistry.findById(this, accountIdOrEmail)
+            ?: AccountRegistry.findByEmail(this, accountIdOrEmail)
+            ?: return
+        val prevId = WebViewHolder.activeAccountId
+        if (target.id == prevId && WebViewHolder.get() != null) {
+            if (::profileView.isInitialized) profileView.refreshAccountList()
+            if (currentMode != ShellMode.PROFILE || !baseLayer.startReverseToConversations()) {
+                selectTab(ShellTab.CONVERSATIONS)
+            }
+            return
+        }
+        BridgeClient.clearContextCache()
+        val result = WebViewHolder.switchAccount(this, headlessEngineHost, target)
+        result.webView.webViewClient = createMainWebViewClient()
+        val cachedConvs = ShellCache.conversationsJson(this, target.id)
+        conversationsView.setConversationsJson(cachedConvs)
+        conversationsView.setLoading(cachedConvs == "[]" && !result.wasHot)
+        val cachedProfile = ShellCache.profileJson(this, target.id).ifBlank { target.toProfileJson() }
+        if (::profileView.isInitialized) {
+            profileView.applyProfileJson(cachedProfile)
+            profileView.refreshAccountList()
+        }
+        syncProfileMembership(cachedProfile)
+        updateFirstNameFromProfile(cachedProfile)
+        ConversationBitmapCache.preloadRecentAsync(this)
+        armConversationsSyncWatchdog()
+        if (currentMode != ShellMode.PROFILE || !baseLayer.startReverseToConversations()) {
+            selectTab(ShellTab.CONVERSATIONS)
+        }
+        showAccountSwitchBanner(target.displayName())
     }
     private var contextPollInFlight = false
     private var contextPollFailures = 0

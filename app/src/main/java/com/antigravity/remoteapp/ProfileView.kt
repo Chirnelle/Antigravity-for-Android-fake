@@ -106,6 +106,7 @@ class ProfileView(context: Context) : LinearLayout(context) {
         }
 
     var onSwitchAccount: ((String) -> Unit)? = null
+    var onRemoveAccount: ((AccountSlot) -> Unit)? = null
     var onAddAccount: (() -> Unit)? = null
     var onScanConnect: (() -> Unit)? = null
     var onSignIn: (() -> Unit)? = null
@@ -389,8 +390,6 @@ class ProfileView(context: Context) : LinearLayout(context) {
             addView(upgradeRow)
         }
         val actionsCard = makeCardGroup(bottomMarginDp = 10).apply {
-            addView(addAccountRow)
-            addCardDivider(this)
             addView(scanRow)
             addCardDivider(this)
             addView(settingsRow)
@@ -406,9 +405,11 @@ class ProfileView(context: Context) : LinearLayout(context) {
         refreshAccountList()
     }
 
-    /** Vertical card listing known accounts above the upgrade row; tap a row to switch accounts. */
+    /** Vertical card listing multi-profile accounts above the upgrade row; tap to switch instantly, long-press to remove. */
     fun refreshAccountList() {
-        val accounts = accountStore.list()
+        val slots = AccountRegistry.list(context)
+        val activeId = AccountRegistry.activeAccountId(context)
+        val hotIds = WebViewHolder.activeHotIds()
         val card = accountCard ?: LinearLayout(context).apply {
             orientation = VERTICAL
             layoutParams = LayoutParams(
@@ -418,57 +419,124 @@ class ProfileView(context: Context) : LinearLayout(context) {
             accountCard = this
         }
         card.removeAllViews()
-        if (accounts.isEmpty()) {
-            if (card.parent === rowsContainer) rowsContainer.removeView(card)
-            return
-        }
         card.background = shellRoundedBg(palette.surfaceAlt, context.shellDp(24).toFloat())
-        val activeEmail = accountStore.activeEmail()
-        for (account in accounts) {
+        for ((index, slot) in slots.withIndex()) {
+            if (index > 0) {
+                card.addView(View(context).apply {
+                    setBackgroundColor(palette.divider)
+                    layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.shellDp(1).coerceAtLeast(1)).apply {
+                        marginStart = context.shellDp(64); marginEnd = context.shellDp(16)
+                    }
+                })
+            }
+            val isActive = slot.id == activeId
+            val isHot = slot.id in hotIds
             val row = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 isClickable = true
                 isFocusable = true
                 foreground = shellRippleBg(Color.TRANSPARENT, 0f, palette.ripple)
-                setPadding(context.shellDp(12), context.shellDp(10), context.shellDp(12), context.shellDp(10))
+                setPadding(context.shellDp(14), context.shellDp(11), context.shellDp(14), context.shellDp(11))
                 layoutParams = LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
                 setOnClickListener {
-                    accountStore.setActive(account.email)
-                    refreshAccountList()
-                    onSwitchAccount?.invoke(account.email)
+                    if (!isActive) {
+                        onSwitchAccount?.invoke(slot.id)
+                    }
                 }
+                setOnLongClickListener {
+                    if (slots.size > 1 || slot.id != AccountRegistry.DEFAULT_ACCOUNT_ID) {
+                        onRemoveAccount?.invoke(slot)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            val avatarWrap = FrameLayout(context).apply {
+                layoutParams = LayoutParams(context.shellDp(42), context.shellDp(42))
             }
             val avatar = TextView(context).apply {
                 gravity = Gravity.CENTER
-                text = (account.name.ifBlank { account.email }.trim().firstOrNull()
-                    ?: 'A').uppercaseChar().toString()
+                text = (slot.displayName().trim().firstOrNull() ?: 'A').uppercaseChar().toString()
                 setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16f)
                 typeface = ShellFonts.medium(context)
-                setTextColor(palette.accent)
-                background = shellOvalBg(palette.surface)
-                layoutParams = LayoutParams(context.shellDp(42), context.shellDp(42))
+                setTextColor(if (isActive) Color.WHITE else palette.accent)
+                background = shellOvalBg(if (isActive) palette.accent else palette.surface)
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
             }
-            row.addView(avatar)
+            avatarWrap.addView(avatar)
+            if (slot.avatarUrl.isNotBlank()) {
+                val thumbView = ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    visibility = View.GONE
+                    clipToOutline = true
+                    outlineProvider = object : ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: android.graphics.Outline) {
+                            outline.setOval(0, 0, view.width, view.height)
+                        }
+                    }
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+                avatarWrap.addView(thumbView)
+                GoogleAvatarRepository.request(slot.avatarUrl, 96) { res ->
+                    if (!res.bitmap.isRecycled) {
+                        thumbView.setImageBitmap(res.bitmap)
+                        thumbView.visibility = View.VISIBLE
+                        avatar.visibility = View.INVISIBLE
+                    }
+                }
+            }
+            if (isHot) {
+                avatarWrap.addView(View(context).apply {
+                    background = shellOvalBg(0xFF34A853.toInt())
+                    layoutParams = FrameLayout.LayoutParams(context.shellDp(10), context.shellDp(10), Gravity.BOTTOM or Gravity.END)
+                })
+            }
+            row.addView(avatarWrap)
             val labels = LinearLayout(context).apply {
                 orientation = VERTICAL
                 layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginStart = context.shellDp(12)
                 }
             }
-            labels.addView(TextView(context).apply {
-                text = account.name.ifBlank { account.email.substringBefore('@') }
+            val titleRow = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(TextView(context).apply {
+                text = slot.displayName()
                 setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f)
                 typeface = ShellFonts.bold(context)
                 setTextColor(palette.text)
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
             })
+            if (slot.plan.isNotBlank()) {
+                titleRow.addView(TextView(context).apply {
+                    text = slot.plan
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10f)
+                    typeface = ShellFonts.medium(context)
+                    setTextColor(palette.accent)
+                    background = shellRoundedBg(palette.surface, context.shellDp(8).toFloat())
+                    setPadding(context.shellDp(6), context.shellDp(1), context.shellDp(6), context.shellDp(1))
+                    layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = context.shellDp(6)
+                    }
+                })
+            }
+            labels.addView(titleRow)
             labels.addView(TextView(context).apply {
-                text = account.email
+                text = slot.email.ifBlank { if (isActive) "Active profile" else "Tap to switch" }
                 setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = ShellFonts.regular(context)
                 setTextColor(palette.textSecondary)
@@ -476,7 +544,7 @@ class ProfileView(context: Context) : LinearLayout(context) {
                 ellipsize = android.text.TextUtils.TruncateAt.END
             })
             row.addView(labels)
-            if (account.email.equals(activeEmail, ignoreCase = true)) {
+            if (isActive) {
                 row.addView(TextView(context).apply {
                     text = "✓"
                     setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 18f)
@@ -487,6 +555,14 @@ class ProfileView(context: Context) : LinearLayout(context) {
             }
             card.addView(row)
         }
+        card.addView(View(context).apply {
+            setBackgroundColor(palette.divider)
+            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.shellDp(1).coerceAtLeast(1)).apply {
+                marginStart = context.shellDp(16); marginEnd = context.shellDp(16)
+            }
+        })
+        (addAccountRow.parent as? ViewGroup)?.removeView(addAccountRow)
+        card.addView(addAccountRow)
         if (card.parent !== rowsContainer) {
             val upgradeCard = upgradeRow.parent
             val index = if (upgradeCard is View) rowsContainer.indexOfChild(upgradeCard) else 0

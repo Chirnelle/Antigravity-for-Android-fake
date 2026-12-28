@@ -67,6 +67,16 @@
       try {
         var p = payload || {};
         var b = window.AndroidBridge;
+        var ackJson = JSON.stringify({
+            requestId: normText(p.requestId || p.id || ''),
+            action: normText(p.action || ''),
+            conversationKey: normText(p.conversationKey || ''),
+            ok: !!p.ok,
+            mode: normText(p.mode || ''),
+            reason: normText(p.reason || ''),
+            count: Number(p.count || 0)
+          });
+        if (sendPort({ type: 'webActionAck', data: ackJson })) { return; }
         if (b && typeof b.onWebActionAck === 'function') {
           b.onWebActionAck(JSON.stringify({
             requestId: normText(p.requestId || p.id || ''),
@@ -328,9 +338,689 @@
           if (titleBar) titleBar.setAttribute('data-ag-shell-hide', '1');
           var pBack = document.querySelector('[data-testid="mobile-back-to-home"]');
           if (pBack) pBack.setAttribute('data-ag-shell-hide', '1');
+          if (currentMode === 'plugins') {
+            enforceMarketView();
+          }
         }
       } catch (e) {}
     }
+
+    var lastMarketRedirectAt = 0;
+    var marketSavedScrollTop = 0;
+    var marketSavedScrollEl = null;
+    var marketDetailActive = false;
+    var marketPendingUntil = 0;
+    var marketPendingTimer = null;
+    var lastMarketDetailSig = '';
+    var marketExitRestoringUntil = 0;
+    var marketAddPollTimer = null;
+    var marketPendingTimestamp = 0;
+
+    function isMarketSearchPresent() {
+      try {
+        var el = document.querySelector('[data-testid="customizations_search_input"], input[type="search"], input[placeholder*="Search" i]');
+        if (!el) return false;
+        var r = el.getBoundingClientRect();
+        return r.width > 40 && r.height > 16;
+      } catch (e) { return false; }
+    }
+
+    function findMarketScroller() {
+      try {
+        if (marketSavedScrollEl && document.contains(marketSavedScrollEl) &&
+            marketSavedScrollEl.scrollHeight > marketSavedScrollEl.clientHeight + 20) {
+          return marketSavedScrollEl;
+        }
+        var mainRoot = document.querySelector('main, [role="main"], #main-content') || document.body;
+        var best = null;
+        var bestSpan = 0;
+        var candidates = [mainRoot];
+        if (mainRoot && mainRoot.parentElement) candidates.push(mainRoot.parentElement);
+        if (mainRoot) {
+          var kids = mainRoot.querySelectorAll('div, section');
+          for (var i = 0; i < kids.length && i < 60; i++) candidates.push(kids[i]);
+        }
+        for (var j = 0; j < candidates.length; j++) {
+          var c = candidates[j];
+          if (!c || c === document.body || c === document.documentElement) continue;
+          var span = (c.scrollHeight || 0) - (c.clientHeight || 0);
+          if (span > 40) {
+            var st = getComputedStyle(c);
+            if (/auto|scroll/i.test(st.overflowY || '') || c.scrollTop > 0) {
+              if (c.scrollTop > 0 || span > bestSpan) {
+                best = c;
+                bestSpan = span;
+                if (c.scrollTop > 0) break;
+              }
+            }
+          }
+        }
+        return best || document.scrollingElement || document.documentElement;
+      } catch (e) {
+        return document.scrollingElement || document.documentElement;
+      }
+    }
+
+    function captureMarketScrollPos(evTarget) {
+      try {
+        if (currentMode !== 'plugins') return;
+        if (marketDetailActive || Date.now() < marketExitRestoringUntil) return;
+        if (!isMarketSearchPresent()) return;
+        if (evTarget && evTarget !== document && evTarget !== window && evTarget.scrollTop > 0 &&
+            evTarget.scrollHeight > evTarget.clientHeight + 20) {
+          marketSavedScrollEl = evTarget;
+          marketSavedScrollTop = evTarget.scrollTop;
+          return;
+        }
+        var sc = findMarketScroller();
+        var top = sc ? (sc.scrollTop || 0) : 0;
+        var winTop = window.scrollY || window.pageYOffset || 0;
+        if (winTop > top) {
+          marketSavedScrollEl = document.scrollingElement || document.documentElement;
+          marketSavedScrollTop = winTop;
+        } else if (sc) {
+          marketSavedScrollEl = sc;
+          marketSavedScrollTop = top;
+        }
+      } catch (e) {}
+    }
+
+    function extractMarketCardPreview(card) {
+      try {
+        if (!card) return null;
+        var name = '';
+        var hEl = card.querySelector('h1, h2, h3, h4, strong, [class*="title" i], [class*="name" i]');
+        if (hEl) {
+          var ht = normText(hEl.innerText || hEl.textContent || '');
+          if (ht && ht.length <= 80 && !/^(add|added|✓\s*added|installed|plugin|plugins)$/i.test(ht)) name = ht;
+        }
+        var lines = (card.innerText || '').split(/\n+/).map(normText).filter(function(s) {
+          return s && !/^(add|added|✓\s*added|installed|adding\.{0,3}|remove|uninstall|official|partner|verified)$/i.test(s);
+        });
+        if (!name && lines.length > 0) name = lines[0].slice(0, 80);
+        if (!name) return null;
+        var description = '';
+        var pEl = card.querySelector('p');
+        if (pEl) {
+          var pt = normText(pEl.innerText || pEl.textContent || '');
+          if (pt && pt !== name) description = pt;
+        }
+        if (!description) {
+          for (var li = 0; li < lines.length; li++) {
+            if (lines[li] !== name && lines[li].length >= 12) { description = lines[li]; break; }
+          }
+        }
+        var logoUrl = '';
+        var img = card.querySelector('img[src]');
+        if (img && img.src) {
+          logoUrl = img.src;
+        } else {
+          var svg = card.querySelector('svg');
+          if (svg && svg.getBoundingClientRect && svg.getBoundingClientRect().width >= 20) {
+            try { logoUrl = 'data:image/svg+xml;utf8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg)); } catch (e) {}
+          }
+        }
+        var addBtn = findMarketAddButton(card);
+        var isAdded = false;
+        if (addBtn) {
+          var bt = normText(addBtn.innerText || addBtn.textContent || '');
+          isAdded = /^(added|✓\s*added|installed|remove|uninstall)$/i.test(bt);
+        }
+        var slug = name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+        return {
+          id: slug,
+          slug: slug,
+          name: name,
+          description: description,
+          version: '',
+          logoUrl: logoUrl,
+          isAdded: isAdded,
+          isAdding: false,
+          loading: true,
+          suggestedPrompts: [],
+          skills: [],
+          rules: [],
+          uiPlugins: [],
+          mcpServers: [],
+          contextUsage: null,
+          readmeHtml: '',
+          url: location.href || ''
+        };
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function findClickedMarketCard(target) {
+      try {
+        if (!target || !target.closest) return null;
+        if (target.closest('input, textarea, select, [role="searchbox"], [role="tab"], [role="combobox"], [role="listbox"]')) return null;
+        var btn = target.closest('button, [role="button"]');
+        if (btn) {
+          var bt = normText(btn.innerText || btn.textContent || '');
+          if (bt.length <= 28 && /^(add|install|added|✓\s*added|installed|adding\.{0,3}|installing\.{0,3}|remove|uninstall|all|filter|filters|clear|close|×|x|marketplace|installed|plugins|skills|rules|see all|view all|show more)$/i.test(bt)) {
+            return null;
+          }
+        }
+        var mainRoot = document.querySelector('main, [role="main"], #main-content') || document.body;
+        var cur = target;
+        var depth = 0;
+        var best = null;
+        while (cur && cur !== mainRoot && cur !== document.body && depth < 9) {
+          var rect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+          if (rect && rect.width >= 120 && rect.height >= 44 && rect.height <= 340) {
+            var tag = (cur.tagName || '').toLowerCase();
+            var isClickable = tag === 'a' || tag === 'button' || tag === 'article' || cur.getAttribute('role') === 'button' || cur.hasAttribute('data-plugin-card');
+            if (!isClickable) {
+              try { isClickable = (window.getComputedStyle(cur).cursor === 'pointer'); } catch (e) {}
+            }
+            if (isClickable) {
+              var txt = normText(cur.innerText || cur.textContent || '');
+              if (txt.length >= 3 && txt.length <= 600) {
+                best = cur;
+                if (cur.querySelector('img, svg') || cur.querySelector('p, h2, h3, h4')) break;
+              }
+            }
+          }
+          cur = cur.parentElement;
+          depth++;
+        }
+        return best;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    try {
+      document.addEventListener('scroll', function(ev) { captureMarketScrollPos(ev && ev.target); }, true);
+      document.addEventListener('pointerdown', function() { captureMarketScrollPos(null); }, true);
+      document.addEventListener('click', function(ev) {
+        if (!isUiOwnerFrame() || currentMode !== 'plugins' || marketDetailActive) return;
+        if (!isMarketSearchPresent()) return;
+        var card = findClickedMarketCard(ev && ev.target);
+        if (!card) return;
+        var preview = extractMarketCardPreview(card);
+        if (!preview) return;
+        captureMarketScrollPos(null);
+        document.documentElement.setAttribute('data-ag-market-detail', '1');
+        marketDetailActive = true;
+        marketPendingUntil = Date.now() + 1100;
+        lastMarketDetailSig = '';
+        emitMarketDetail(preview);
+        if (marketPendingTimer) { try { clearTimeout(marketPendingTimer); } catch (e) {} }
+        marketPendingTimer = setTimeout(function() {
+          marketPendingTimer = null;
+          if (marketDetailActive && isMarketSearchPresent()) {
+            document.documentElement.removeAttribute('data-ag-market-detail');
+            marketDetailActive = false;
+            marketPendingUntil = 0;
+            lastMarketDetailSig = '';
+            emitMarketDetail({ cancelled: true });
+          }
+        }, 950);
+      }, true);
+    } catch (e) {}
+
+    function findMarketAddButton(root) {
+      var btns = (root || document).querySelectorAll('button, [role="button"]');
+      for (var i = 0; i < btns.length; i++) {
+        var b = btns[i];
+        var t = normText(b.innerText || b.textContent || '');
+        if (/^(add|install|added|✓\s*added|installed|adding\.{0,3}|installing\.{0,3}|remove|uninstall)$/i.test(t)) {
+          return b;
+        }
+      }
+      return null;
+    }
+
+    function scrapeMarketPluginDetail() {
+      try {
+        var mainRoot = document.querySelector('main, [role="main"], #main-content') || document.body;
+        if (!mainRoot) return null;
+        var addBtn = findMarketAddButton(mainRoot);
+        if (!addBtn) return null;
+        var btnText = normText(addBtn.innerText || addBtn.textContent || '');
+        var isAdding = /^(adding|installing)/i.test(btnText);
+        var isAdded = /^(added|✓\s*added|installed|remove|uninstall)$/i.test(btnText);
+
+        // Find plugin title near top of mainRoot
+        var name = '';
+        var headings = mainRoot.querySelectorAll('h1, h2');
+        for (var hi = 0; hi < headings.length; hi++) {
+          var ht = normText(headings[hi].innerText || headings[hi].textContent || '');
+          if (ht && !/^plugins?$/i.test(ht) && !/^(overview|skills|rules|mcp|ui plugins|setup|requirements|try it)$/i.test(ht)) {
+            name = ht;
+            break;
+          }
+        }
+        if (!name) return null;
+
+        // Find hero logo (img or svg near title/header)
+        var logoUrl = '';
+        var headerWrap = addBtn.parentElement;
+        for (var up = 0; up < 4 && headerWrap && headerWrap !== mainRoot; up++) {
+          var img = headerWrap.querySelector('img[src]');
+          if (img && img.src) { logoUrl = img.src; break; }
+          var svg = headerWrap.querySelector('svg');
+          if (svg && svg.getBoundingClientRect().width >= 24) {
+            try {
+              var sXml = new XMLSerializer().serializeToString(svg);
+              logoUrl = 'data:image/svg+xml;utf8,' + encodeURIComponent(sXml);
+              break;
+            } catch (e) {}
+          }
+          headerWrap = headerWrap.parentElement;
+        }
+
+        // Description: first meaningful paragraph before Overview / tabs
+        var description = '';
+        var ps = mainRoot.querySelectorAll('p');
+        for (var pi = 0; pi < ps.length && pi < 8; pi++) {
+          var pt = normText(ps[pi].innerText || ps[pi].textContent || '');
+          if (pt.length >= 16 && pt !== name) {
+            description = pt;
+            break;
+          }
+        }
+
+        // Extract version if present
+        var version = '';
+        var fullText = (mainRoot.innerText || '');
+        var vm = fullText.match(/\bVersion\s*\n+\s*([vV]?\d+\.\d+[\w.-]*)/);
+        if (vm) version = vm[1];
+
+        // Extract suggestedPrompts, skills/commands, rules, uiPlugins, mcpServers, contextUsage
+        var suggestedPrompts = [];
+        var skills = [];
+        var rules = [];
+        var uiPlugins = [];
+        var mcpServers = [];
+        var contextUsage = null;
+
+        try {
+          var seenPrompts = {};
+          var promptCandidates = mainRoot.querySelectorAll('li, button, [role="button"]');
+          for (var spi = 0; spi < promptCandidates.length && suggestedPrompts.length < 6; spi++) {
+            var spEl = promptCandidates[spi];
+            var spParent = spEl.parentElement;
+            if (!spParent) continue;
+            var spText = normText(spEl.innerText || spEl.textContent || '');
+            if (spText.length < 18 || spText.length > 160) continue;
+            if (/^(add|added|install|installed|overview|skills|rules|ui plugins|mcp|version|google does not control)/i.test(spText)) continue;
+            if (spEl.querySelector('svg') && spEl.closest && !spEl.closest('pre, code, table') && spEl.getBoundingClientRect().top < 520) {
+              if (!seenPrompts[spText] && spText !== description && spText !== name) {
+                seenPrompts[spText] = true;
+                suggestedPrompts.push(spText);
+              }
+            }
+          }
+        } catch (e) {}
+
+        function scrapeNamedSection(sectionRegex) {
+          var out = [];
+          try {
+            var secHeaders = mainRoot.querySelectorAll('h2, h3, h4, button, [role="button"], div');
+            for (var si = 0; si < secHeaders.length; si++) {
+              var sh = secHeaders[si];
+              if (sh.children.length > 4) continue;
+              var st = normText(sh.innerText || sh.textContent || '');
+              if (!sectionRegex.test(st)) continue;
+              var container = sh.parentElement;
+              if (!container) continue;
+              var rows = container.querySelectorAll('li, [role="listitem"], p, div');
+              var seen = {};
+              for (var ri = 0; ri < rows.length; ri++) {
+                var row = rows[ri];
+                if (row === sh || row.contains(sh) || sh.contains(row)) continue;
+                if (row.children.length > 3) continue;
+                var rt = normText(row.innerText || row.textContent || '');
+                if (!rt || rt.length < 3 || rt.length > 260 || sectionRegex.test(rt)) continue;
+                var firstStrong = row.querySelector('strong, b, code, span:first-child');
+                var itemName = firstStrong ? normText(firstStrong.innerText || firstStrong.textContent || '') : '';
+                var itemDesc = '';
+                if (itemName && itemName.length < rt.length) {
+                  itemDesc = normText(rt.slice(itemName.length).replace(/^[:\-–—\s]+/, ''));
+                } else {
+                  var mSlash = rt.match(/^(\/?[a-zA-Z0-9_.-]+)\s+(.+)$/);
+                  if (mSlash) { itemName = mSlash[1]; itemDesc = mSlash[2]; }
+                  else { itemName = rt; }
+                }
+                itemName = itemName.replace(/^\//, '');
+                if (!itemName || seen[itemName]) continue;
+                seen[itemName] = true;
+                out.push({ name: itemName, description: itemDesc, relPath: '' });
+              }
+              if (out.length > 0) break;
+            }
+          } catch (e) {}
+          return out;
+        }
+
+        skills = scrapeNamedSection(/^(skills|commands)(\s+\d+)?$/i);
+        rules = scrapeNamedSection(/^rules(\s+\d+)?$/i);
+        uiPlugins = scrapeNamedSection(/^ui\s+plugins?(\s+\d+)?$/i);
+
+        try {
+          var mcpRaw = scrapeNamedSection(/^mcp(\s+servers?)?(\s+\d+)?$/i);
+          for (var mi = 0; mi < mcpRaw.length; mi++) {
+            mcpServers.push({ name: mcpRaw[mi].name, connected: false, toolCount: 0, tools: [] });
+          }
+        } catch (e) {}
+
+        try {
+          var cuMatch = fullText.match(/Context usage\s*\(?([\d,]+)\s*tokens\)?[\s\S]{0,240}?([\d,]+)\s*\/\s*([\d,]+)\s*tokens\s*\(([\d.]+)%\)/i);
+          if (cuMatch) {
+            var cuTokens = parseInt(cuMatch[2].replace(/,/g, ''), 10) || parseInt(cuMatch[1].replace(/,/g, ''), 10) || 0;
+            var cuBudget = parseInt(cuMatch[3].replace(/,/g, ''), 10) || 20000;
+            var cuPercent = parseFloat(cuMatch[4]) || (cuBudget > 0 ? Math.round((cuTokens * 1000) / cuBudget) / 10 : 0);
+            var skillsTok = 0, rulesTok = 0, mcpTok = 0;
+            var mSk = fullText.match(/Skills\s*\(([\d,]+)\s*tokens\)/i); if (mSk) skillsTok = parseInt(mSk[1].replace(/,/g, ''), 10) || 0;
+            var mRu = fullText.match(/Rules\s*\(([\d,]+)\s*tokens\)/i); if (mRu) rulesTok = parseInt(mRu[1].replace(/,/g, ''), 10) || 0;
+            var mMc = fullText.match(/MCP\s*\(([\d,]+)\s*tokens\)/i); if (mMc) mcpTok = parseInt(mMc[1].replace(/,/g, ''), 10) || 0;
+            contextUsage = {
+              tokens: cuTokens,
+              budget: cuBudget,
+              percent: cuPercent,
+              skillsTokens: skillsTok,
+              rulesTokens: rulesTok,
+              mcpTokens: mcpTok,
+              breakdown: []
+            };
+          }
+        } catch (e) {}
+
+        // Extract README / Overview HTML (clone mainRoot and strip hero header, tabs, structured sections, and version footer)
+        var readmeHtml = '';
+        try {
+          var clone = mainRoot.cloneNode(true);
+          var killSels = 'script, iframe, style, nav, [data-ag-market-hidden="1"], [data-testid="plugins-section-header"], [data-testid="customizations_tab_toggle_button"]';
+          var killNodes = clone.querySelectorAll(killSels);
+          for (var ki = 0; ki < killNodes.length; ki++) killNodes[ki].remove();
+          // Remove Add/Added button, tab buttons, and duplicated hero title/description
+          var cBtns = clone.querySelectorAll('button, [role="button"]');
+          for (var bi = 0; bi < cBtns.length; bi++) {
+            var bt = normText(cBtns[bi].innerText || cBtns[bi].textContent || '');
+            if (/^(add|install|added|✓\s*added|installed|adding\.{0,3}|remove|uninstall|back|overview|skills|commands|rules|ui plugins|mcp|show \d+ breakdown)$/i.test(bt)) {
+              cBtns[bi].remove();
+            }
+          }
+          // Strip duplicated top h1 title and first description paragraph
+          var firstH1 = clone.querySelector('h1');
+          if (firstH1 && normText(firstH1.innerText || firstH1.textContent || '') === name) {
+            firstH1.remove();
+          }
+          if (description) {
+            var cPs = clone.querySelectorAll('p');
+            for (var cpi = 0; cpi < cPs.length && cpi < 4; cpi++) {
+              if (normText(cPs[cpi].innerText || cPs[cpi].textContent || '') === description) {
+                cPs[cpi].remove();
+                break;
+              }
+            }
+          }
+          // Strip Google disclaimer / Version footer text blocks
+          var footers = clone.querySelectorAll('p, div, section, footer');
+          for (var fi = 0; fi < footers.length; fi++) {
+            var ft = normText(footers[fi].innerText || footers[fi].textContent || '');
+            if (ft && ft.length < 400 && (/^Google does not control the availability/i.test(ft) || /^Version\s+[vV]?\d+\.\d+/i.test(ft))) {
+              footers[fi].remove();
+            }
+          }
+          // Resolve relative image URLs & strip inline event handlers
+          var cImgs = clone.querySelectorAll('img');
+          for (var ii = 0; ii < cImgs.length; ii++) {
+            var src = cImgs[ii].getAttribute('src') || '';
+            if (src && !/^(https?:|data:)/i.test(src)) {
+              try { cImgs[ii].setAttribute('src', new URL(src, location.href).href); } catch (e) {}
+            }
+            cImgs[ii].setAttribute('onerror', "this.style.display='none'");
+          }
+          var allEls = clone.querySelectorAll('*');
+          for (var ei = 0; ei < allEls.length; ei++) {
+            var attrs = allEls[ei].attributes;
+            for (var ai = attrs.length - 1; ai >= 0; ai--) {
+              var an = attrs[ai].name.toLowerCase();
+              if (an.indexOf('on') === 0 && an !== 'onerror') allEls[ei].removeAttribute(attrs[ai].name);
+            }
+          }
+          readmeHtml = (clone.innerHTML || '').trim();
+          if (readmeHtml.length > 140000) readmeHtml = readmeHtml.slice(0, 140000);
+        } catch (e) {}
+
+        var slug = '';
+        var pathParts = (location.pathname || '').split('/').filter(Boolean);
+        if (pathParts.length > 0) slug = pathParts[pathParts.length - 1].toLowerCase();
+        if (!slug || slug === 'plugins' || slug === 'marketplace') {
+          slug = name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+        }
+
+        return {
+          id: slug,
+          slug: slug,
+          name: name,
+          description: description,
+          version: version,
+          logoUrl: logoUrl,
+          isAdded: isAdded,
+          isAdding: isAdding,
+          loading: false,
+          buttonText: btnText,
+          suggestedPrompts: suggestedPrompts,
+          skills: skills,
+          rules: rules,
+          uiPlugins: uiPlugins,
+          mcpServers: mcpServers,
+          contextUsage: contextUsage,
+          readmeHtml: readmeHtml,
+          url: location.href || ''
+        };
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function restoreMarketScrollLoop(targetTop) {
+      if (targetTop <= 0) return;
+      var deadline = Date.now() + 1800;
+      var stableCount = 0;
+      function step() {
+        try {
+          if (currentMode !== 'plugins' || marketDetailActive) return;
+          if (isMarketSearchPresent()) {
+            var sc = findMarketScroller();
+            if (sc && sc.scrollHeight >= targetTop + 40) {
+              if (Math.abs((sc.scrollTop || 0) - targetTop) > 4) {
+                sc.scrollTop = targetTop;
+                if (sc === document.scrollingElement || sc === document.documentElement) {
+                  window.scrollTo(0, targetTop);
+                }
+                stableCount = 0;
+              } else {
+                stableCount++;
+              }
+              if (stableCount >= 4) return;
+            }
+          }
+        } catch (e) {}
+        if (Date.now() < deadline) {
+          setTimeout(function() { requestAnimationFrame(step); }, 55);
+        }
+      }
+      requestAnimationFrame(step);
+    }
+
+    function emitMarketDetail(detail) {
+      try {
+        var json = JSON.stringify(detail);
+        if (sendPort({ type: 'marketPluginDetail', data: json })) return true;
+        if (window.AndroidBridge && typeof window.AndroidBridge.onMarketPluginDetail === 'function') {
+          window.AndroidBridge.onMarketPluginDetail(json);
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    function emitMarketAddResult(res) {
+      try {
+        var json = JSON.stringify(res);
+        if (sendPort({ type: 'marketPluginAddResult', data: json })) return true;
+        if (window.AndroidBridge && typeof window.AndroidBridge.onMarketPluginAddResult === 'function') {
+          window.AndroidBridge.onMarketPluginAddResult(json);
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    window.__agClickMarketAdd = function() {
+      try {
+        var mainRoot = document.querySelector('main, [role="main"], #main-content') || document.body;
+        var btn = findMarketAddButton(mainRoot);
+        if (!btn) {
+          emitMarketAddResult({ ok: false, added: false, error: 'Add button not found' });
+          return false;
+        }
+        var curText = normText(btn.innerText || btn.textContent || '');
+        var detail = scrapeMarketPluginDetail() || {};
+        if (/^(added|✓\s*added|installed)$/i.test(curText)) {
+          emitMarketAddResult({ ok: true, added: true, name: detail.name || '', slug: detail.slug || '', buttonText: curText });
+          return true;
+        }
+        btn.click();
+        if (marketAddPollTimer) { clearInterval(marketAddPollTimer); marketAddPollTimer = null; }
+        var started = Date.now();
+        marketAddPollTimer = setInterval(function() {
+          try {
+            var b2 = findMarketAddButton(document.querySelector('main, [role="main"], #main-content') || document.body);
+            var t2 = b2 ? normText(b2.innerText || b2.textContent || '') : '';
+            var d2 = scrapeMarketPluginDetail() || detail;
+            if (/^(added|✓\s*added|installed|remove|uninstall)$/i.test(t2)) {
+              clearInterval(marketAddPollTimer);
+              marketAddPollTimer = null;
+              emitMarketAddResult({ ok: true, added: true, name: d2.name || '', slug: d2.slug || '', buttonText: t2 });
+              return;
+            }
+            if (Date.now() - started > 16000) {
+              clearInterval(marketAddPollTimer);
+              marketAddPollTimer = null;
+              emitMarketAddResult({ ok: true, added: false, timeout: true, name: d2.name || '', slug: d2.slug || '', buttonText: t2 });
+            }
+          } catch (e) {}
+        }, 500);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    };
+
+    window.__agExitMarketDetail = function() {
+      try {
+        if (marketAddPollTimer) { clearInterval(marketAddPollTimer); marketAddPollTimer = null; }
+        marketDetailActive = false;
+        lastMarketDetailSig = '';
+        marketExitRestoringUntil = Date.now() + 1800;
+        var html = document.documentElement;
+        if (html) html.removeAttribute('data-ag-market-detail');
+        var savedTop = marketSavedScrollTop || 0;
+        // Prefer official back button inside main content; fallback to history.back()
+        var backBtn = document.querySelector('main button[aria-label*="Back" i], main [data-testid*="back"], button[aria-label="Back"]');
+        if (backBtn) {
+          backBtn.click();
+        } else {
+          try { history.back(); } catch (e) {}
+        }
+        restoreMarketScrollLoop(savedTop);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    };
+
+    function enforceMarketView() {
+      try {
+        var html = document.documentElement;
+        if (!html) return;
+        if (currentMode !== 'plugins') {
+          html.removeAttribute('data-ag-market-ready');
+          html.removeAttribute('data-ag-market-detail');
+          marketDetailActive = false;
+          lastMarketDetailSig = '';
+          return;
+        }
+        var route = getRouteInfo();
+        var isAutoDom = !!document.querySelector('[data-testid="automations-view"], [data-testid="sidecars-view"]') ||
+          /\/automations?\b|\/sidecars?\b/i.test(location.pathname || '');
+        var onMarketOrSubpage = route.isPlugins && !isAutoDom;
+        if (!onMarketOrSubpage) {
+          html.setAttribute('data-ag-market-ready', '0');
+          html.removeAttribute('data-ag-market-detail');
+          marketDetailActive = false;
+          var now = Date.now();
+          if (now - lastMarketRedirectAt > 900) {
+            lastMarketRedirectAt = now;
+            openTab('plugins');
+          }
+          return;
+        }
+        html.setAttribute('data-ag-market-ready', '1');
+        // Strip everything above the Marketplace search bar (Plugins title, web device switcher, web tabs).
+        var searchEl = document.querySelector('[data-testid="customizations_search_input"], input[type="search"], input[placeholder*="Search" i]');
+        if (searchEl) {
+          if (marketDetailActive && Date.now() > marketPendingUntil) {
+            marketDetailActive = false;
+            marketPendingUntil = 0;
+            lastMarketDetailSig = '';
+            html.removeAttribute('data-ag-market-detail');
+          }
+          var cur = searchEl;
+          var mainRoot = document.querySelector('main, [role="main"], #main-content') || document.body;
+          var depth = 0;
+          while (cur && cur !== mainRoot && cur !== document.body && depth < 8) {
+            var parent = cur.parentElement;
+            if (!parent) break;
+            var sib = parent.firstElementChild;
+            while (sib && sib !== cur) {
+              sib.setAttribute('data-ag-market-hidden', '1');
+              sib = sib.nextElementSibling;
+            }
+            cur = parent;
+            depth++;
+          }
+        } else {
+          // On a Market subpage (e.g. plugin detail), hide top-level "Plugins" h1 and mirror detail into native UI.
+          var h1s = document.querySelectorAll('h1');
+          for (var i = 0; i < h1s.length; i++) {
+            if (/^plugins?$/i.test(normText(h1s[i].innerText || h1s[i].textContent))) {
+              h1s[i].setAttribute('data-ag-market-hidden', '1');
+            }
+          }
+          if (marketPendingTimer) { try { clearTimeout(marketPendingTimer); } catch (e) {} marketPendingTimer = null; }
+          marketPendingUntil = 0;
+          if (Date.now() > marketExitRestoringUntil) {
+            var detail = scrapeMarketPluginDetail();
+            if (detail && detail.name) {
+              var sig = detail.slug + '|' + detail.name + '|' + detail.isAdded + '|' + detail.isAdding + '|' +
+                (detail.skills ? detail.skills.length : 0) + '|' + (detail.rules ? detail.rules.length : 0) + '|' +
+                (detail.uiPlugins ? detail.uiPlugins.length : 0) + '|' + (detail.mcpServers ? detail.mcpServers.length : 0) + '|' +
+                (detail.suggestedPrompts ? detail.suggestedPrompts.length : 0) + '|' +
+                (detail.contextUsage ? detail.contextUsage.tokens : 0) + '|' +
+                (detail.readmeHtml ? detail.readmeHtml.length : 0);
+              if (sig !== lastMarketDetailSig) {
+                if (emitMarketDetail(detail)) {
+                  lastMarketDetailSig = sig;
+                  marketDetailActive = true;
+                  html.setAttribute('data-ag-market-detail', '1');
+                }
+              } else if (marketDetailActive) {
+                html.setAttribute('data-ag-market-detail', '1');
+              }
+            }
+          }
+        }
+      } catch (e) {}
+    }
+    try { window.__agEnforceMarketView = enforceMarketView; } catch (e) {}
 
     function detectConnectingState() {
       try {
@@ -747,6 +1437,30 @@
         if (href) {
           try { url = new URL(href, location.href).href; } catch (e) { url = href; }
         }
+        var approxUpdatedAt = 0;
+        if (running) {
+          approxUpdatedAt = Date.now();
+        } else if (parsed.timeText) {
+          var tt = parsed.timeText.trim().toLowerCase();
+          var nowMs = Date.now();
+          if (tt === 'now' || tt === 'just now' || tt === '刚刚') {
+            approxUpdatedAt = nowMs;
+          } else {
+            var tm = tt.match(/^(\d+)\s*(s|sec|m|min|h|hr|d|w|mo|y)/);
+            if (tm) {
+              var n = parseInt(tm[1], 10) || 0;
+              var u = tm[2];
+              var mult = u === 's' || u === 'sec' ? 1000
+                : u === 'm' || u === 'min' ? 60000
+                : u === 'h' || u === 'hr' ? 3600000
+                : u === 'd' ? 86400000
+                : u === 'w' ? 604800000
+                : u === 'mo' ? 2592000000
+                : 31536000000;
+              approxUpdatedAt = Math.max(1, nowMs - n * mult);
+            }
+          }
+        }
         items.push({
           id: id,
           title: parsed.title,
@@ -755,7 +1469,7 @@
           pinned: pinned,
           unread: unread,
           running: running,
-          updatedAt: 0,
+          updatedAt: approxUpdatedAt,
           timeText: parsed.timeText
         });
       }
@@ -776,10 +1490,21 @@
           items.push({ id: lid, title: lp.title, preview: lp.preview, url: lurl, pinned: false, updatedAt: 0, timeText: lp.timeText });
         }
       }
+      var livePinnedIds = {};
+      var hasLivePinned = false;
       for (var k = 0; k < items.length; k++) {
         var it = items[k];
+        if (it.pinned) { livePinnedIds[it.id] = 1; hasLivePinned = true; }
         if (!mergedById[it.id]) mergedOrder.push(it.id);
         mergedById[it.id] = it;
+      }
+      // Sync authoritative PC pinned set: clear stale pinned flags on items unpinned on PC.
+      if (hasLivePinned || items.length >= 3) {
+        for (var mk in mergedById) {
+          if (Object.prototype.hasOwnProperty.call(mergedById, mk) && mergedById[mk] && mergedById[mk].pinned && !livePinnedIds[mk]) {
+            mergedById[mk].pinned = false;
+          }
+        }
       }
       return items.length;
     }
@@ -1329,9 +2054,29 @@
       } catch (e) { return false; }
     }
 
+    function settingsSectionAliases(sectionName) {
+      var low = normText(sectionName).toLowerCase();
+      var map = {
+        'general': ['general', '\u5e38\u89c4'],
+        'appearance': ['appearance', '\u5916\u89c2'],
+        'voice': ['voice', '\u8bed\u97f3'],
+        'keyboard shortcuts': ['keyboard shortcuts', '\u952e\u76d8\u5feb\u6377\u952e', 'shortcuts'],
+        'notifications': ['notifications', '\u901a\u77e5'],
+        'models': ['models', '\u6a21\u578b', 'models & usage'],
+        'usage': ['usage', '\u7528\u91cf', 'models & usage'],
+        'models & usage': ['models & usage', 'models', 'usage', '\u6a21\u578b', '\u7528\u91cf'],
+        'permissions': ['permissions', '\u6743\u9650'],
+        'browser': ['browser', '\u6d4f\u89c8\u5668'],
+        'environments': ['environments', 'runtime', 'environment', '\u8fd0\u884c\u73af\u5883'],
+        'conversations': ['conversations', '\u5bf9\u8bdd'],
+        'give feedback': ['give feedback', 'feedback', '\u63d0\u4f9b\u53cd\u9988', '\u53cd\u9988']
+      };
+      return map[low] || [low];
+    }
+
     function clickSettingsSectionRow(sheet, sectionName) {
       if (!sheet || !sectionName) return false;
-      var target = normText(sectionName).toLowerCase();
+      var targets = settingsSectionAliases(sectionName);
       var candidates = sheet.querySelectorAll('button, a, [role="button"], [role="menuitem"], li, div');
       var best = null;
       for (var i = 0; i < candidates.length; i++) {
@@ -1340,13 +2085,17 @@
         var t = normText(el.innerText || el.textContent || '');
         if (!t || t.length > 60) continue;
         var low = t.toLowerCase();
-        if (low === target) {
-          best = el;
-          break;
+        for (var j = 0; j < targets.length; j++) {
+          var target = targets[j];
+          if (low === target) {
+            best = el;
+            break;
+          }
+          if (!best && (low.indexOf(target) === 0 || target.indexOf(low) === 0)) {
+            best = el;
+          }
         }
-        if (!best && (low.indexOf(target) === 0 || target.indexOf(low) === 0)) {
-          best = el;
-        }
+        if (best && targets.indexOf(low) >= 0) break;
       }
       if (best) {
         try { best.click(); return true; } catch (e) {}
@@ -1385,6 +2134,93 @@
           sendPort({ type: 'actionResult', action: 'openSettingsSection', ok: false });
         }
         return false;
+      } catch (e) { return false; }
+    }
+
+    function applyOfficialSetting(payload) {
+      try {
+        var data = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});
+        var section = normText(data.section || '');
+        var label = normText(data.label || '').toLowerCase();
+        var controlType = normText(data.controlType || 'toggle').toLowerCase();
+        var val = normText(data.value || '');
+        if (!section || !label) return false;
+        try { document.documentElement.setAttribute('data-ag-selecting-model', '1'); } catch (e) {}
+        setTimeout(function () {
+          try { document.documentElement.removeAttribute('data-ag-selecting-model'); } catch (e) {}
+        }, 2600);
+        openSettingsSection(section, 0);
+        setTimeout(function () {
+          var ok = false;
+          try {
+            var sheet = document.querySelector('[data-testid="bottom-sheet"], [role="dialog"], main') || document;
+            var rows = sheet.querySelectorAll('div, li, label, section');
+            var targetRow = null;
+            for (var i = 0; i < rows.length; i++) {
+              var r = rows[i];
+              if (!visible(r)) continue;
+              var txt = normText(r.innerText || r.textContent || '').toLowerCase();
+              if (txt.indexOf(label) >= 0 && txt.length < 280) {
+                if (!targetRow || txt.length < normText(targetRow.innerText || '').length) targetRow = r;
+              }
+            }
+            if (targetRow) {
+              if (controlType === 'toggle') {
+                var sw = targetRow.querySelector('[role="switch"], input[type="checkbox"], button[aria-checked]');
+                if (sw) {
+                  var cur = sw.getAttribute('aria-checked') === 'true' || sw.checked === true;
+                  var want = val === 'true' || val === '1' || val === 'on';
+                  if (cur !== want) sw.click();
+                  ok = true;
+                }
+              } else if (controlType === 'segment' || controlType === 'button') {
+                var btns = targetRow.querySelectorAll('button, [role="button"], [role="radio"], [role="tab"]');
+                var lowVal = val.toLowerCase();
+                for (var b = 0; b < btns.length; b++) {
+                  var bt = normText(btns[b].innerText || btns[b].textContent || '').toLowerCase();
+                  if (bt === lowVal || (lowVal && bt.indexOf(lowVal) >= 0)) {
+                    btns[b].click();
+                    ok = true;
+                    break;
+                  }
+                }
+              } else if (controlType === 'dropdown') {
+                var trig = targetRow.querySelector('button, [role="combobox"], select');
+                if (trig) {
+                  trig.click();
+                  setTimeout(function () {
+                    try {
+                      var opts = document.querySelectorAll('[role="option"], [role="menuitem"], li, button');
+                      var lv = val.toLowerCase();
+                      for (var o = 0; o < opts.length; o++) {
+                        if (!visible(opts[o])) continue;
+                        var ot = normText(opts[o].innerText || opts[o].textContent || '').toLowerCase();
+                        if (ot === lv || (lv && ot.indexOf(lv) === 0)) {
+                          opts[o].click();
+                          break;
+                        }
+                      }
+                    } catch (e2) {}
+                    try { closeOpenMenus(); } catch (e3) {}
+                    setTimeout(function () {
+                      try { closeSettingsSheet(); } catch (e4) {}
+                      try { document.documentElement.removeAttribute('data-ag-selecting-model'); } catch (e5) {}
+                    }, 180);
+                  }, 240);
+                  ok = true;
+                }
+              }
+            }
+          } catch (e) {}
+          if (controlType !== 'dropdown') {
+            setTimeout(function () {
+              try { closeSettingsSheet(); } catch (e6) {}
+              try { document.documentElement.removeAttribute('data-ag-selecting-model'); } catch (e7) {}
+            }, 220);
+          }
+          sendPort({ type: 'actionResult', action: 'applyOfficialSetting', ok: ok });
+        }, 560);
+        return true;
       } catch (e) { return false; }
     }
 
@@ -1583,14 +2419,15 @@
     }
 
     function clickAutomationsDirect() {
-      var btn = document.querySelector('[data-testid="automations-button"], a[href*="/automations"]');
+      var btn = document.querySelector('[data-testid="automations-button"], [data-testid*="automation"], [data-testid*="sidecar"], a[href*="/automations"], a[href*="/sidecars"]');
       if (btn) {
         try { btn.click(); return true; } catch (e) {}
       }
       var all = document.querySelectorAll('a, button, [role="button"], [role="link"], [role="menuitem"]');
       for (var i = 0; i < all.length; i++) {
         if (all[i].closest && all[i].closest('#ag-shell-welcome')) continue;
-        if (/^automations?$/i.test(normText(all[i].innerText || all[i].textContent))) {
+        var txt = normText(all[i].innerText || all[i].textContent);
+        if (/^(?:automations?|\u81ea\u52a8\u5316|\u5b9a\u65f6\u4efb\u52a1)$/i.test(txt)) {
           try { all[i].click(); return true; } catch (e) {}
         }
       }
@@ -2243,6 +3080,10 @@
       try {
         var trigger = document.querySelector('[data-testid="model-selector-trigger"]');
         if (!trigger) { closeOpenMenus(); return false; }
+        try { document.documentElement.setAttribute('data-ag-selecting-model', '1'); } catch (e) {}
+        setTimeout(function () {
+          try { document.documentElement.removeAttribute('data-ag-selecting-model'); } catch (e) {}
+        }, 1200);
         trigger.click();
         setTimeout(function () {
           try {
@@ -3310,6 +4151,25 @@
             }
           }
         }
+        try {
+          var inst = window.__agInstanceList;
+          if (Array.isArray(inst) && inst.length) {
+            var named = [];
+            for (var ii = 0; ii < inst.length && named.length < 12; ii++) {
+              var nm = normText(inst[ii] && inst[ii].name);
+              if (!nm || named.some(function (x) { return x.label.toLowerCase() === nm.toLowerCase(); })) continue;
+              named.push({ id: 'machine:' + nm, label: nm, subtitle: inst[ii].status === 1 ? 'Online' : 'Offline', kind: 'machine' });
+            }
+            if (named.length) {
+              var rest = out.machines.filter(function (x) {
+                if (x.kind === 'remote' || x.kind === 'this') return false;
+                return !named.some(function (n) { return n.label.toLowerCase() === String(x.label || '').toLowerCase(); });
+              });
+              out.machines = [out.machines[0]].concat(named, rest);
+              if (out.machineKind === 'this') { out.machineKind = 'machine'; }
+            }
+          }
+        } catch (eI) {}
         return out;
       } catch (e) { return null; }
     }
@@ -3482,7 +4342,8 @@
         var connecting = detectConnectingState();
         var signedOut = detectSignedOut();
         var chromeReady = composerCovered && sidebarHidden && !connecting && !signedOut;
-        var readyConversation = currentMode === 'conversation' && (r.hasConversationView || !!r.conversationId) &&
+        var readyConversation = currentMode === 'conversation' &&
+          (r.hasConversationView || (!!r.conversationId && hasVisibleMessages)) &&
           !r.isSettings && !r.isPlugins && !r.isAutomations && chromeReady &&
           (hasVisibleMessages || now - webReadyRouteStableSince >= 1600);
         var readyNewchat = currentMode === 'newchat' && !r.hasConversationView && !r.isSettings &&
@@ -3565,12 +4426,21 @@
     function findEditorIn(composer) {
       if (composer && composer.nodeType === 1 && (composer.isContentEditable || composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT' || composer.getAttribute('role') === 'textbox')) return composer;
       var root = composer || document;
-      var selfSel = 'textarea, [contenteditable="true"], [role="textbox"], .no-focus-agent-input';
-      if (root && root.matches && root.matches(selfSel)) return root;
-      var sel = '[contenteditable="true"][data-lexical-editor="true"], [contenteditable="true"], textarea, [role="textbox"], .no-focus-agent-input';
-      var list = root.querySelectorAll ? root.querySelectorAll(sel) : [];
-      for (var i = 0; i < list.length; i++) if (isClickableVisible(list[i])) return list[i];
-      return list.length ? list[0] : null;
+      // Priority order, not document order: on the 2.43.1 new-chat page a ".no-focus-agent-input"
+      // wrapper around the Remote/project pickers precedes the Lexical editor, and returning it
+      // made every new-chat send write into the picker row instead of the editor.
+      var prefs = ['[contenteditable="true"][data-lexical-editor="true"]', '[contenteditable="true"]', 'textarea', '[role="textbox"]'];
+      var fallback = null;
+      for (var p = 0; p < prefs.length; p++) {
+        var list = root.querySelectorAll ? root.querySelectorAll(prefs[p]) : [];
+        for (var i = 0; i < list.length; i++) {
+          if (isClickableVisible(list[i])) return list[i];
+          if (!fallback) fallback = list[i];
+        }
+      }
+      if (fallback) return fallback;
+      if (root && root.matches && root.matches('.no-focus-agent-input')) return root;
+      return root.querySelector ? root.querySelector('.no-focus-agent-input') : null;
     }
     function dispatchEnter(editor) {
       if (!editor) return false;
@@ -3651,6 +4521,316 @@
         }
       } catch (e) {}
       return removed;
+    }
+
+    // ---- Lexical-safe composer helpers (2.43.1 composer is a Lexical contenteditable) ----
+    // Verified on the live page: execCommand('insertText') lands where Lexical's own selection
+    // is, and Lexical syncs that from the DOM on the async selectionchange event, so a caret
+    // moved synchronously right before insertText is ignored. insertText('') and
+    // execCommand('delete') do not clear the editor; a beforeinput deleteContentBackward over a
+    // select-all range does (Lexical reads the DOM selection for beforeinput).
+    function agSleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    function agWaitFor(fn, timeoutMs) {
+      return new Promise(function (resolve) {
+        var t0 = Date.now();
+        (function tick() {
+          var v = null;
+          try { v = fn(); } catch (e) { v = null; }
+          if (v) { resolve(v); return; }
+          if (Date.now() - t0 >= timeoutMs) { resolve(null); return; }
+          setTimeout(tick, 60);
+        })();
+      });
+    }
+    function isRichEditor(editor) { return !!editor && editor.tagName !== 'TEXTAREA' && editor.tagName !== 'INPUT'; }
+    function editorSelectAll(editor) {
+      try { editor.focus(); } catch (e) {}
+      try {
+        var sel = window.getSelection(), r = document.createRange();
+        r.selectNodeContents(editor);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        return true;
+      } catch (e) { return false; }
+    }
+    function editorCaretToEnd(editor) {
+      try { editor.focus(); } catch (e) {}
+      try {
+        var sel = window.getSelection(), r = document.createRange();
+        r.selectNodeContents(editor);
+        r.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        return true;
+      } catch (e) { return false; }
+    }
+    function editorIsEmpty(editor) {
+      try {
+        if (!isRichEditor(editor)) return !String(editor.value || '').trim();
+        if (editor.querySelector('[contenteditable="false"], [data-lexical-decorator="true"]')) return false;
+        return !readEditorCleanText(editor).trim();
+      } catch (e) { return false; }
+    }
+    function deleteSelectionViaBeforeInput(editor) {
+      try {
+        var E = typeof InputEvent === 'function' ? InputEvent : Event;
+        editor.dispatchEvent(new E('beforeinput', { inputType: 'deleteContentBackward', bubbles: true, cancelable: true }));
+      } catch (e) {}
+    }
+    async function agClearEditor(editor) {
+      if (!editor) return false;
+      if (!isRichEditor(editor)) { setReactInputValue(editor, ''); return true; }
+      for (var i = 0; i < 3; i++) {
+        if (editorIsEmpty(editor)) return true;
+        editorSelectAll(editor);
+        if (i > 0) await agSleep(50);
+        deleteSelectionViaBeforeInput(editor);
+        await agSleep(60);
+      }
+      return editorIsEmpty(editor);
+    }
+    async function agAppendText(editor, str) {
+      if (!str) return true;
+      if (!editor) return false;
+      if (!isRichEditor(editor)) { setReactInputValue(editor, (editor.value || '') + str); return true; }
+      var before = readEditorCleanText(editor).length;
+      for (var attempt = 0; attempt < 2; attempt++) {
+        editorCaretToEnd(editor);
+        await agSleep(attempt ? 110 : 50);
+        try { document.execCommand('insertText', false, str); } catch (e) {}
+        await agSleep(40);
+        if (readEditorCleanText(editor).length > before) return true;
+      }
+      return false;
+    }
+    function firstWordOf(s) {
+      return normText(s).replace(/^[/@]+/, '').replace(/^\[|\]$/g, '').split(/\s+/)[0] || '';
+    }
+
+    // ---- The official / and @ menu ("Mentions" listbox) ----
+    function mentionListbox() {
+      var lbs = document.querySelectorAll('[role="listbox"][aria-label="Mentions"], [role="listbox"][data-mention-menu]');
+      for (var i = 0; i < lbs.length; i++) if (isElVisible(lbs[i])) return lbs[i];
+      return null;
+    }
+    function optionLabelText(opt) {
+      if (!opt || !opt.querySelector) return '';
+      var lab = opt.querySelector('[data-testid="menu-option-label"]');
+      if (lab) return normText(lab.innerText || lab.textContent || '');
+      var raw = String(opt.innerText || opt.textContent || opt.getAttribute('aria-label') || '');
+      return normText(raw.split(/\r?\n/)[0] || raw);
+    }
+    // The click handler sits on the option's inner row (div.cursor-pointer or
+    // [data-testid=menu-category-row]); a click on the outer [role=option] does nothing (2.43.1).
+    function menuOptionTarget(opt) {
+      if (!opt || !opt.querySelector) return opt;
+      var lab = opt.querySelector('[data-testid="menu-option-label"]');
+      if (lab && lab.parentElement && lab.parentElement !== opt && opt.contains(lab.parentElement)) return lab.parentElement;
+      return opt.querySelector('.cursor-pointer, [data-testid="menu-category-row"]') || opt;
+    }
+    function clickMenuOption(opt, withPointer) {
+      var el = menuOptionTarget(opt);
+      if (!el) return false;
+      try {
+        if (withPointer) {
+          var r = el.getBoundingClientRect();
+          var o = { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, pointerId: 1, button: 0, buttons: 1 };
+          if (typeof PointerEvent === 'function') {
+            el.dispatchEvent(new PointerEvent('pointerdown', o));
+            el.dispatchEvent(new PointerEvent('pointerup', o));
+          }
+          el.dispatchEvent(new MouseEvent('mousedown', o));
+          el.dispatchEvent(new MouseEvent('mouseup', o));
+        }
+        el.click();
+        return true;
+      } catch (e) { return false; }
+    }
+    function isCategoryOption(opt) {
+      return !!(opt && opt.querySelector && opt.querySelector('[data-testid="menu-category-row"]'));
+    }
+    function findOptionByLabel(lb, label) {
+      var want = normText(label).toLowerCase();
+      if (!lb || !want) return null;
+      var opts = lb.querySelectorAll('[role="option"]');
+      for (var i = 0; i < opts.length; i++) if (optionLabelText(opts[i]).toLowerCase() === want) return opts[i];
+      return null;
+    }
+    function readMentionOptions(lb) {
+      var out = [], section = '';
+      if (!lb) return out;
+      var opts = lb.querySelectorAll('[role="option"]');
+      for (var i = 0; i < opts.length && out.length < 80; i++) {
+        var o = opts[i];
+        var hdr = o.querySelector('[data-testid="menu-section-header"]');
+        if (hdr) section = normText(hdr.innerText || hdr.textContent || '');
+        var label = optionLabelText(o);
+        if (!label) continue;
+        var desc = o.querySelector('[data-testid="menu-option-description"]');
+        var img = o.querySelector('img[src^="https://"]');
+        out.push({
+          label: label.slice(0, 120),
+          description: normText(desc ? (desc.innerText || desc.textContent || '') : '').slice(0, 200),
+          section: section.slice(0, 40),
+          category: isCategoryOption(o),
+          icon: img ? String(img.getAttribute('src') || '').slice(0, 300) : ''
+        });
+      }
+      return out;
+    }
+    function mentionNoResults(lb) {
+      return !!lb && !lb.querySelector('[role="option"]') && /no matching results/i.test(normText(lb.innerText || ''));
+    }
+    // Server-backed lists (e.g. @conversation:) first show "Searching…" with no options.
+    function mentionSearching(lb) {
+      return !!lb && !lb.querySelector('[role="option"]') && /searching/i.test(normText(lb.innerText || ''));
+    }
+
+    // ---- Native / and @ suggestions mirrored live from the official menu ----
+    // The hidden official editor is scratch space owned by the shell: a query types the
+    // trigger there, reads the official list (commands, skills, rules, plugins, ...),
+    // then clears it again. Sends take priority (window.__agSendBusy).
+    var menuQuerySeq = 0, menuQueryBusy = false;
+    function waitMenuQueryIdle(maxMs) {
+      var t0 = Date.now();
+      return new Promise(function (resolve) {
+        (function poll() {
+          if (!menuQueryBusy || Date.now() - t0 > maxMs) { resolve(); return; }
+          setTimeout(poll, 40);
+        })();
+      });
+    }
+    async function composerMenuQuery(msg) {
+      var reqId = normText((msg && msg.requestId) || '');
+      var trigger = msg && msg.trigger === '@' ? '@' : '/';
+      var query = String((msg && msg.query) || '').replace(/\s+/g, ' ').slice(0, 60);
+      var category = normText((msg && msg.category) || '');
+      var mySeq = ++menuQuerySeq;
+      var replied = false;
+      function reply(ok, items, reason) {
+        if (replied) return;
+        replied = true;
+        sendPort({ type: 'composerMenu', data: JSON.stringify({ requestId: reqId, trigger: trigger, query: query, category: category, ok: !!ok, items: items || [], reason: reason || '' }) });
+      }
+      if (window.__agSendBusy) { reply(false, [], 'busy'); return; }
+      await waitMenuQueryIdle(1500);
+      if (mySeq !== menuQuerySeq) return;
+      if (window.__agSendBusy) { reply(false, [], 'busy'); return; }
+      var comp = getComposer();
+      var editor = comp ? findEditorIn(comp) : null;
+      if (!editor || !isRichEditor(editor)) { reply(false, [], 'editor_missing'); return; }
+      menuQueryBusy = true;
+      var items = [], ok = false, reason = '';
+      try {
+        if (!(await agClearEditor(editor))) { reason = 'editor_busy'; return; }
+        var rest = trigger + query;
+        if (category) {
+          if (!(await agAppendText(editor, trigger))) { reason = 'input_failed'; return; }
+          var lb0 = await agWaitFor(mentionListbox, 1800);
+          var row = lb0 ? findOptionByLabel(lb0, category) : null;
+          if (!row) { reason = 'category_missing'; return; }
+          clickMenuOption(row, false);
+          await agWaitFor(function () { return /:\s*$/.test(readEditorCleanText(editor)) ? true : null; }, 1500);
+          rest = query;
+        }
+        if (rest && !(await agAppendText(editor, rest))) { reason = 'input_failed'; return; }
+        // Results can arrive asynchronously (rules, conversations, files): wait until stable.
+        var lastSig = null, stableSince = 0, t0 = Date.now(), limit = category ? 5000 : 2400;
+        while (Date.now() - t0 < limit) {
+          if (mySeq !== menuQuerySeq || window.__agSendBusy) { reason = 'superseded'; return; }
+          var lb = mentionListbox();
+          var cur = lb ? readMentionOptions(lb) : [];
+          var sig = (!lb || mentionSearching(lb)) ? null : (mentionNoResults(lb) ? '-' : cur.map(function (x) { return x.label; }).join('|'));
+          if (sig !== null && sig === lastSig) {
+            if (Date.now() - stableSince >= 280) { items = cur; ok = true; break; }
+          } else {
+            lastSig = sig;
+            stableSince = Date.now();
+          }
+          await agSleep(70);
+        }
+        if (!ok && lastSig !== null) { items = readMentionOptions(mentionListbox()); ok = true; }
+        if (!ok) reason = 'menu_missing';
+      } catch (e) {
+        reason = 'query_failed';
+      } finally {
+        // Clearing the trigger closes the official menu; never send Escape (it can stop a running agent).
+        try { if (!window.__agSendBusy) await agClearEditor(editor); } catch (e2) {}
+        menuQueryBusy = false;
+        if (reason !== 'superseded') reply(ok, items, reason);
+      }
+    }
+
+    // ---- New-chat location ("Where the agent runs") ----
+    function locationTriggerMatches(loc, want) {
+      if (!loc || !want) return false;
+      var kind = normText(loc.getAttribute('data-location-kind') || '').toLowerCase();
+      var lbl = normText(loc.getAttribute('data-location-label') || selectorFirstLine(loc)).toLowerCase();
+      var wk = normText(want.kind || '').toLowerCase();
+      var wl = normText(want.label || '').toLowerCase();
+      if (wk === 'remote' || wl === 'remote') return kind === 'cloud' || kind === 'remote' || lbl === 'remote';
+      return !!wl && lbl === wl;
+    }
+    function findLocationItem(want) {
+      var wk = normText(want.kind || '').toLowerCase();
+      var wl = normText(want.label || '').toLowerCase().replace(/^(?:machine|ssh):\s*/, '');
+      var items = document.querySelectorAll('[data-testid="location-cloud"], [data-testid="location-remote"], [data-testid="location-machine"], [data-testid="location-this"], [data-testid="location-this-computer"]');
+      for (var i = 0; i < items.length; i++) {
+        var el = items[i];
+        if (!isElVisible(el)) continue;
+        var tid = el.getAttribute('data-testid') || '';
+        var first = selectorFirstLine(el).toLowerCase();
+        if (wk === 'remote' || wl === 'remote') {
+          if (tid === 'location-cloud' || tid === 'location-remote' || first === 'remote') return el;
+          continue;
+        }
+        if (wl && first === wl) return el;
+        if (wk === 'this' && (tid === 'location-this' || tid === 'location-this-computer')) return el;
+      }
+      // "This Computer" does not exist in the Remote Agents lobby; one computer is unambiguous.
+      if (wk === 'this' || !wl || wl === 'this computer') {
+        var ms = Array.prototype.filter.call(document.querySelectorAll('[data-testid="location-machine"]'), isElVisible);
+        if (ms.length === 1) return ms[0];
+      }
+      return null;
+    }
+    function pickLocation(want) {
+      return new Promise(function (resolve) {
+        try {
+          var loc = document.querySelector('[data-testid="location-selector-trigger"]');
+          if (!loc) { resolve('no_selector'); return; }
+          if (normText(want.kind || '').toLowerCase() === 'ssh') { resolve('skipped'); return; }
+          if (locationTriggerMatches(loc, want)) { resolve('ok'); return; }
+          try { loc.click(); } catch (e) {}
+          var t0 = Date.now();
+          (function find() {
+            var target = findLocationItem(want);
+            if (target) {
+              try { target.click(); } catch (e) {}
+              setTimeout(function () {
+                try { closeOpenMenus(); } catch (e) {}
+                var l2 = document.querySelector('[data-testid="location-selector-trigger"]');
+                resolve(l2 && locationTriggerMatches(l2, want) ? 'ok' : 'clicked');
+              }, 280);
+              return;
+            }
+            if (Date.now() - t0 > 1600) { try { closeOpenMenus(); } catch (e) {} resolve('missing'); return; }
+            setTimeout(find, 90);
+          })();
+        } catch (e) { resolve('error'); }
+      });
+    }
+    function readVisibleAlertText() {
+      try {
+        var nodes = document.querySelectorAll('[role="alert"], [role="alertdialog"], [data-sonner-toast], [aria-live="assertive"]');
+        for (var i = nodes.length - 1; i >= 0; i--) {
+          var el = nodes[i];
+          if (!isElVisible(el)) continue;
+          var t = normText(el.innerText || el.textContent || '');
+          if (t && t.length > 3) return t.slice(0, 120);
+        }
+      } catch (e) {}
+      return '';
     }
 
     function sendConversationMessage(payload) {
@@ -3736,14 +4916,13 @@
         }
         return false;
       }
-      function dispatchEscape(target) {
-        try {
-          var o = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
-          target.dispatchEvent(new KeyboardEvent('keydown', o));
-          target.dispatchEvent(new KeyboardEvent('keyup', o));
-        } catch (e) {}
-      }
       function collectMenuOptions() {
+        var mlb = mentionListbox();
+        if (mlb) {
+          var mOut = [], mList = mlb.querySelectorAll('[role="option"]');
+          for (var mi = 0; mi < mList.length; mi++) if (isClickableVisible(mList[mi])) mOut.push(mList[mi]);
+          return mOut;
+        }
         var c = getComposer(), out = [], seen = [];
         if (!c) return out;
         var cb = c.getBoundingClientRect();
@@ -3767,52 +4946,29 @@
       function cleanOptionLabel(s) {
         return normText(s).replace(/^[/@\s]+/, '').replace(/^\[|\]$/g, '').replace(/^[/@\s]+/, '').toLowerCase();
       }
-      function pickOption(opts, trigger) {
-        var q = cleanOptionLabel(trigger);
-        if (!q) return null;
+      function pickOption(opts, tok, exactOnly) {
+        if (!opts || !opts.length || !tok) return null;
+        var full = cleanOptionLabel(tok.label || tok.value || '');
+        var q = cleanOptionLabel(tok.query ? tok.query : firstWordOf(tok.label || tok.value || ''));
         var best = null, bestScore = 99;
         for (var i = 0; i < opts.length; i++) {
           var el = opts[i];
-          var raw = normText(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
-          if (!raw) continue;
-          var main = raw.split('\n')[0] || raw;
-          var c = cleanOptionLabel(main);
+          if (isCategoryOption(el)) continue;
+          var c = cleanOptionLabel(optionLabelText(el));
           if (!c) continue;
           var score = -1;
-          if (c === q) score = 0;
-          else if (c.indexOf(q) === 0) score = 1;
-          else if (c.indexOf(q) >= 0) score = 2;
-          else if (q.indexOf(c) >= 0 && c.length >= 2) score = 3;
+          if (full && c === full) score = 0;
+          else if (exactOnly) continue;
+          else if (q && c === q) score = 1;
+          else if (full && c.indexOf(full) === 0) score = 2;
+          else if (q && c.indexOf(q) === 0) score = 3;
+          else if (q && c.indexOf(q) >= 0) score = 4;
           if (score >= 0 && score < bestScore) { best = el; bestScore = score; }
         }
         return best;
       }
       function clickOption(el, withPointer) {
-        try {
-          if (withPointer) {
-            var r = el.getBoundingClientRect();
-            var o = { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, pointerId: 1, button: 0, buttons: 1 };
-            if (typeof PointerEvent === 'function') {
-              el.dispatchEvent(new PointerEvent('pointerdown', o));
-              el.dispatchEvent(new PointerEvent('pointerup', o));
-            }
-            el.dispatchEvent(new MouseEvent('mousedown', o));
-            el.dispatchEvent(new MouseEvent('mouseup', o));
-          }
-          el.click();
-          return true;
-        } catch (e) { return false; }
-      }
-      function clickSlashMenu(slashCmd) {
-        var cmd = slashCmd.split(/\s+/)[0].replace(/^\//, '').toLowerCase();
-        if (!cmd) return false;
-        var items = collectMenuOptions();
-        for (var i = 0; i < items.length; i++) {
-          var el = items[i];
-          var label = normText(el.innerText || el.textContent || '').replace(/^\//, '').toLowerCase();
-          if (label && (label === cmd || label.indexOf(cmd + ' ') === 0)) return clickOption(el, false);
-        }
-        return false;
+        return clickMenuOption(el, withPointer);
       }
       function parseTokens() {
         var raw = data.tokens;
@@ -3828,7 +4984,12 @@
             var label = typeof t.label === 'string' ? t.label : value;
             var start = Number(t.start), end = Number(t.end);
             if (!isFinite(start) || !isFinite(end) || start < 0 || end <= start) continue;
-            out.push({ kind: kind, value: value, label: label, start: Math.min(start, text.length), end: Math.min(end, text.length) });
+            out.push({
+              kind: kind, value: value, label: label,
+              category: typeof t.category === 'string' ? normText(t.category) : '',
+              query: typeof t.query === 'string' ? t.query : '',
+              start: Math.min(start, text.length), end: Math.min(end, text.length)
+            });
           }
         }
         if (!out.length) {
@@ -3847,145 +5008,146 @@
         return clean;
       }
       function tokenTrigger(tok) {
+        var ch = tok.kind === 'command' ? '/' : '@';
+        if (tok.query) return ch + normText(tok.query);
         var src = (tok.kind === 'command' ? (tok.value || tok.label) : (tok.label || tok.value)) || '';
-        src = normText(src).replace(/^[/@]+/, '').replace(/^\[|\]$/g, '').trim();
-        var q = src.split(/\s+/)[0] || '';
-        return q ? (tok.kind === 'command' ? '/' + q : '@' + q) : '';
-      }
-      function appendEditorText(str) {
-        if (!str) return true;
-        try {
-          if (!ensureEditorFocus()) return false;
-          if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
-            setReactInputValue(editor, (editor.value || '') + str);
-            return true;
-          }
-          var sel = window.getSelection(), r = document.createRange();
-          r.selectNodeContents(editor);
-          r.collapse(false);
-          sel.removeAllRanges();
-          sel.addRange(r);
-          var ok = false;
-          try { ok = !!document.execCommand('insertText', false, str); } catch (e) {}
-          if (!ok) {
-            editor.appendChild(document.createTextNode(str));
-            var E = typeof InputEvent === 'function' ? InputEvent : Event;
-            editor.dispatchEvent(new E('input', { bubbles: true, inputType: 'insertText', data: str }));
-          }
-          return true;
-        } catch (e) { return false; }
+        var q = firstWordOf(src);
+        return q ? ch + q : '';
       }
       function editorChipCount() {
         try {
           return editor.querySelectorAll('[contenteditable="false"], [data-token], [data-chip], [data-mention], [data-testid*="chip"]').length;
         } catch (e) { return 0; }
       }
-      function waitUntil(fn, timeoutMs) {
-        return new Promise(function (resolve) {
-          var start = Date.now(), timer = null;
-          function tick() {
-            if (done) { clearTimeout(timer); resolve(false); return; }
-            var v = false;
-            try { v = fn(); } catch (e) {}
-            if (v) { clearTimeout(timer); resolve(v); return; }
-            if (Date.now() - start >= timeoutMs) { clearTimeout(timer); resolve(false); return; }
-            timer = setTimeout(tick, 70);
-          }
-          tick();
-        });
-      }
 
       var tokens = parseTokens();
-      if (!tokens.length) {
-        if (hasText) {
-          try { writeEditorText(editor, ''); } catch (e) {}
-          writeEditorText(editor, text);
-          var written = '';
-          try { written = readEditorCleanText(editor).trim(); } catch (e) {}
-          if (!written) { ack(false, 'input_failed', 'editor empty after write'); return false; }
+      var wantMachine = (data.machine && typeof data.machine === 'object') ? data.machine : null;
+
+      async function typeTokenTrigger(tok) {
+        if (tok.category) {
+          // Drill-down item (e.g. a rule): pick the category row, then filter inside it.
+          if (!(await agAppendText(editor, tok.kind === 'command' ? '/' : '@'))) return 'trigger input failed';
+          var lb = await agWaitFor(mentionListbox, 2500);
+          var row = lb ? findOptionByLabel(lb, tok.category) : null;
+          if (!row) return 'no menu category ' + tok.category;
+          clickMenuOption(row, false);
+          await agWaitFor(function () { return /:\s*$/.test(readEditorCleanText(editor)) ? true : null; }, 1500);
+          var sub = normText(tok.query || '') || firstWordOf(tok.label || tok.value || '');
+          if (sub && !(await agAppendText(editor, sub))) return 'trigger input failed';
+          return '';
         }
-        var attempts = 0, enterAttempt = 0, mode = '';
-        var lastClickAt = 0;
-        var poll = setInterval(function () {
-          if (done) { clearInterval(poll); return; }
-          attempts++;
-          if (attempts === 1 || attempts - lastClickAt >= 6) {
-            if (clickSendIfAvailable()) { lastClickAt = attempts; if (!mode) mode = 'send_click'; }
+        var trigger = tokenTrigger(tok);
+        if (!trigger) return 'empty token';
+        if (!(await agAppendText(editor, trigger))) return 'trigger input failed';
+        return '';
+      }
+
+      async function insertTokens() {
+        var cursor = 0;
+        for (var i = 0; i < tokens.length; i++) {
+          if (done) return false;
+          var tok = tokens[i];
+          if (tok.start > cursor && !(await agAppendText(editor, text.slice(cursor, tok.start)))) {
+            ack(false, 'input_failed', 'append text failed'); return false;
           }
-          if (hasText && attempts === 14 && !enterAttempt && !confirmed()) {
-            enterAttempt = attempts;
-            mode = 'enter_fallback';
-            dispatchEnter(editor);
+          var chipsBefore = editorChipCount();
+          var err = await typeTokenTrigger(tok);
+          if (err) { ack(false, 'input_failed', err); return false; }
+          var pick = await agWaitFor(function () { return pickOption(collectMenuOptions(), tok, true); }, tok.category ? 5000 : 2500) ||
+            pickOption(collectMenuOptions(), tok, false);
+          if (!pick) { ack(false, 'token_option_missing', 'no menu option for ' + normText(tok.label || tok.value)); return false; }
+          var typedText = readEditorCleanText(editor) || '';
+          var appliedFn = function () {
+            if (mentionListbox() || collectMenuOptions().length) return false;
+            var cur = readEditorCleanText(editor) || '';
+            return editorChipCount() > chipsBefore || cur !== typedText;
+          };
+          clickOption(pick, false);
+          var applied = await agWaitFor(appliedFn, 1500);
+          if (!applied && !done) {
+            var retryPick = pickOption(collectMenuOptions(), tok, false);
+            if (retryPick) clickOption(retryPick, true);
+            applied = await agWaitFor(appliedFn, 900);
           }
-          if (confirmed()) {
-            clearInterval(poll);
-            ack(true, mode || 'send_click', '');
-            notifySent();
-            return;
-          }
-          if (attempts >= (hasText ? 50 : 80)) {
-            clearInterval(poll);
-            ack(false, mode || 'send_click', 'not_confirmed');
-          }
-        }, 80);
+          if (!applied) { ack(false, 'token_apply_failed', 'token not applied: ' + normText(tok.label || tok.value)); return false; }
+          cursor = tok.end;
+          // The official chip brings its own trailing space; do not double it.
+          if (text.charAt(cursor) === ' ' && /\s$/.test(readEditorCleanText(editor))) cursor++;
+        }
+        if (done) return false;
+        if (cursor < text.length && !(await agAppendText(editor, text.slice(cursor)))) {
+          ack(false, 'input_failed', 'append text failed'); return false;
+        }
         return true;
       }
 
+      async function writePlainText() {
+        var want = text.replace(/\s+/g, '');
+        var okWrite = await agAppendText(editor, text);
+        if (!okWrite || readEditorCleanText(editor).replace(/\s+/g, '') !== want) {
+          // Something else was in the editor (restored draft, open typeahead): rebuild once.
+          await agClearEditor(editor);
+          okWrite = await agAppendText(editor, text);
+        }
+        if (!okWrite || !readEditorCleanText(editor).trim()) { ack(false, 'input_failed', 'editor empty after write'); return false; }
+        return true;
+      }
+
+      async function sendAndConfirm() {
+        var mode = '';
+        var t0 = Date.now(), clicks = 0, lastClickAt = 0, entered = false;
+        var limit = hasText ? 9000 : 10000;
+        while (!done) {
+          var now = Date.now();
+          if (clicks || entered) {
+            if (confirmed()) { ack(true, mode || 'send_click', ''); notifySent(); return; }
+          } else if (!hasText && sentSignal()) {
+            ack(true, 'auto', ''); notifySent(); return;
+          }
+          // The send button only renders once the editor has content; click it at most twice.
+          if (clicks < 2 && (clicks === 0 || now - lastClickAt > 1800)) {
+            if (clickSendIfAvailable()) { clicks++; lastClickAt = now; if (!mode) mode = 'send_click'; }
+          }
+          if (hasText && !entered && clicks === 0 && now - t0 > 1500) {
+            entered = true;
+            mode = 'enter_fallback';
+            dispatchEnter(editor);
+          }
+          if (now - t0 > limit) {
+            var why = readVisibleAlertText();
+            ack(false, mode || 'send_click', (clicks || entered) ? ('not_confirmed' + (why ? ': ' + why : '')) : 'send_button_missing');
+            return;
+          }
+          await agSleep(80);
+        }
+      }
+
       (async function () {
+        window.__agSendBusy = Date.now();
         try {
+          await waitMenuQueryIdle(1500);
+          if (done) return;
+          if (wantMachine) {
+            var locRes = await pickLocation(wantMachine);
+            if (locRes === 'missing' && normText(wantMachine.kind || '').toLowerCase() !== 'remote') {
+              ack(false, 'machine_unavailable', 'machine_unavailable: ' + normText(wantMachine.label || wantMachine.id || '')); return;
+            }
+          }
           if (!ensureEditorFocus()) { ack(false, 'editor_missing', 'editor missing'); return; }
-          try { writeEditorText(editor, ''); } catch (e) {}
-          var cursor = 0;
-          for (var i = 0; i < tokens.length; i++) {
-            if (done) return;
-            var tok = tokens[i];
-            if (tok.start > cursor && !appendEditorText(text.slice(cursor, tok.start))) {
-              ack(false, 'input_failed', 'append text failed'); return;
+          if (hasText || tokens.length) {
+            if (!(await agClearEditor(editor))) { ack(false, 'input_failed', 'editor not cleared'); return; }
+            if (tokens.length) {
+              if (!(await insertTokens())) return;
+            } else if (!(await writePlainText())) {
+              return;
             }
-            var trigger = tokenTrigger(tok);
-            if (!trigger) { ack(false, 'invalid_token', 'empty token'); return; }
-            var chipsBefore = editorChipCount();
-            if (!appendEditorText(trigger)) { ack(false, 'input_failed', 'trigger input failed'); return; }
-            var opts = await waitUntil(function () { var o = collectMenuOptions(); return o.length ? o : false; }, 2500);
-            var pick = opts ? pickOption(opts, trigger) : null;
-            if (!pick) { ack(false, 'token_option_missing', 'no menu option for ' + normText(tok.label || tok.value)); return; }
-            var typedText = '';
-            try { typedText = readEditorCleanText(editor) || ''; } catch (e) {}
-            clickOption(pick, false);
-            var appliedFn = function () {
-              var menuGone = collectMenuOptions().length === 0;
-              var cur = '';
-              try { cur = readEditorCleanText(editor) || ''; } catch (e) {}
-              return menuGone && (editorChipCount() > chipsBefore || cur !== typedText);
-            };
-            var applied = await waitUntil(appliedFn, 2000);
-            if (!applied && !done) {
-              var retryPick = pickOption(collectMenuOptions(), trigger);
-              if (retryPick) clickOption(retryPick, true);
-              applied = await waitUntil(appliedFn, 700);
-            }
-            if (!applied) { ack(false, 'token_apply_failed', 'token not applied'); return; }
-            cursor = tok.end;
           }
-          if (done) return;
-          if (cursor < text.length && !appendEditorText(text.slice(cursor))) {
-            ack(false, 'input_failed', 'append text failed'); return;
-          }
-          var auto = await waitUntil(function () {
-            var cur = '';
-            try { cur = readEditorCleanText(editor).trim(); } catch (e) {}
-            return (!cur && sentSignal()) ? true : false;
-          }, 420);
-          if (!done && auto) { ack(true, 'token_action', ''); notifySent(); return; }
-          var sent = await waitUntil(function () {
-            clickSendIfAvailable();
-            return sentSignal();
-          }, 6000);
-          if (done) return;
-          if (sent) { ack(true, 'token_send', ''); notifySent(); }
-          else ack(false, 'token_send_failed', 'message not confirmed');
+          base = readState();
+          await sendAndConfirm();
         } catch (e) {
-          ack(false, 'token_flow_failed', 'token flow error');
+          ack(false, 'send_flow_failed', 'send flow error');
+        } finally {
+          window.__agSendBusy = 0;
         }
       })();
       return true;
@@ -4437,14 +5599,22 @@ function removePickedAttachments(msg) {
       function ack(ok) {
         if (ackSent) return;
         ackSent = true;
+        setTimeout(function () {
+          try { document.documentElement.removeAttribute('data-ag-selecting-model'); } catch (e) {}
+        }, 260);
         sendPort({ type: 'actionResult', action: action, ok: ok });
         if (ok) {
+          setTimeout(function () { probeNewChatProjects(); }, 340);
           setTimeout(function () { syncConversationView(true); }, 220);
-          setTimeout(function () { syncConversationView(true); }, 760);
+          setTimeout(function () { syncConversationView(true); }, 820);
         }
       }
       function run(loc) {
         if (window.__agMachineSeq !== seq) return false;
+        try { document.documentElement.setAttribute('data-ag-selecting-model', '1'); } catch (e) {}
+        setTimeout(function () {
+          try { document.documentElement.removeAttribute('data-ag-selecting-model'); } catch (e) {}
+        }, 1600);
         var kind = normText(loc.getAttribute('data-location-kind') || '').toLowerCase();
         var curLabel = normText(loc.getAttribute('data-location-label') || selectorFirstLine(loc));
         if (mode === 'remote' && (kind === 'remote' || kind === 'cloud' || /^(remote|cloud)$/i.test(curLabel))) { ack(true); return true; }
@@ -4484,6 +5654,11 @@ function removePickedAttachments(msg) {
                 if (needle2 && txt2 && txt2.indexOf(needle2) >= 0) { target = el2; break; }
               }
             }
+            if (!target && mode === 'this') {
+              // The Remote Agents lobby has no "This Computer" item; a single computer is unambiguous.
+              var only = Array.prototype.filter.call(document.querySelectorAll('[data-testid="location-machine"]'), isElVisible);
+              if (only.length === 1) target = only[0];
+            }
             if (target) target.click();
           } catch (e) {}
           if (target) {
@@ -4516,12 +5691,34 @@ function removePickedAttachments(msg) {
       return selectNewChatMachine(payload, 'selectSshHost');
     }
 
+    function probeNewChatProjects() {
+      try {
+        var proj = document.querySelector('[data-testid="project-selector-trigger"]');
+        if (!proj) return false;
+        document.documentElement.setAttribute('data-ag-selecting-model', '1');
+        try { proj.click(); } catch (e) {}
+        setTimeout(function () {
+          try { syncConversationView(true); } catch (e2) {}
+          try { closeOpenMenus(); } catch (e3) {}
+          setTimeout(function () {
+            try { document.documentElement.removeAttribute('data-ag-selecting-model'); } catch (e4) {}
+          }, 120);
+        }, 260);
+        return true;
+      } catch (e) { return false; }
+    }
+
     function selectNewChatProject(payload) {
       var data = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});
       var id = normText(data.value || data.id || '');
       var label = normText(data.label || '');
+      var lowLabel = label.toLowerCase();
+      var lowId = id.toLowerCase();
       var proj = document.querySelector('[data-testid="project-selector-trigger"]');
       function ack(ok) {
+        setTimeout(function () {
+          try { document.documentElement.removeAttribute('data-ag-selecting-model'); } catch (e) {}
+        }, 180);
         sendPort({ type: 'actionResult', action: 'selectNewChatProject', ok: ok });
         if (ok) {
           setTimeout(function () { syncConversationView(true); }, 220);
@@ -4529,6 +5726,10 @@ function removePickedAttachments(msg) {
         }
       }
       if (!proj) { ack(false); return false; }
+      try { document.documentElement.setAttribute('data-ag-selecting-model', '1'); } catch (e) {}
+      setTimeout(function () {
+        try { document.documentElement.removeAttribute('data-ag-selecting-model'); } catch (e) {}
+      }, 1500);
       try { proj.click(); } catch (e) {}
       setTimeout(function () {
         var target = null;
@@ -4537,14 +5738,24 @@ function removePickedAttachments(msg) {
             target = document.querySelector('[data-testid="project-selector-no-project"]');
           }
           if (!target) {
-            var items = document.querySelectorAll('[data-testid="project-selector-item"]');
+            var items = document.querySelectorAll('[data-testid="project-selector-item"], [data-testid*="project-selector"] [role="menuitem"], [role="option"]');
             for (var i = 0; i < items.length; i++) {
               if (!isElVisible(items[i])) continue;
-              var it = normText(items[i].innerText || items[i].textContent || '');
-              if (it === label || (id && it === id)) { target = items[i]; break; }
+              var it = normText(items[i].innerText || items[i].textContent || '').toLowerCase();
+              if ((lowLabel && it === lowLabel) || (lowId && it === lowId)) { target = items[i]; break; }
+            }
+            if (!target && lowLabel) {
+              for (var j = 0; j < items.length; j++) {
+                if (!isElVisible(items[j])) continue;
+                var jt = normText(items[j].innerText || items[j].textContent || '').toLowerCase();
+                if (jt.indexOf(lowLabel) >= 0) { target = items[j]; break; }
+              }
             }
           }
-          if (target) target.click();
+          if (target) {
+            var inner = target.querySelector('button, [role="menuitem"], div.cursor-pointer') || target;
+            inner.click();
+          }
         } catch (e) {}
         if (target) {
           setTimeout(function () {
@@ -4555,7 +5766,7 @@ function removePickedAttachments(msg) {
           closeOpenMenus();
           ack(false);
         }
-      }, 220);
+      }, 240);
       return true;
     }
 
@@ -6286,8 +7497,11 @@ function removePickedAttachments(msg) {
           case 'openConversation': if (isUiOwnerFrame()) openConversation(msg); break;
           case 'openNewChat': if (isUiOwnerFrame()) openNewChat(); break;
           case 'openTab': if (isUiOwnerFrame()) openTab(msg.tab); break;
+          case 'marketClickAdd': if (isUiOwnerFrame() && typeof window.__agClickMarketAdd === 'function') window.__agClickMarketAdd(); break;
+          case 'marketExitDetail': if (isUiOwnerFrame() && typeof window.__agExitMarketDetail === 'function') window.__agExitMarketDetail(); break;
           case 'openSettings': if (isUiOwnerFrame()) openSettings(); break;
           case 'openSettingsSection': if (isUiOwnerFrame()) openSettingsSection(msg.section, 0); break;
+          case 'applyOfficialSetting': if (isUiOwnerFrame()) applyOfficialSetting(msg); break;
           case 'closeSettings': if (isUiOwnerFrame()) closeSettingsSheet(); break;
           case 'settingsBack': if (isUiOwnerFrame()) settingsBack(); break;
           case 'clickModelSelector': if (isUiOwnerFrame()) clickModelSelector(); break;
@@ -6300,6 +7514,7 @@ function removePickedAttachments(msg) {
           case 'requestShellState': reportShellState(); break;
           case 'harvestModels': if (isUiOwnerFrame()) harvestWebModels(true); break;
           case 'sendConversationMessage': if (isUiOwnerFrame()) sendConversationMessage(msg); break;
+          case 'composerMenuQuery': if (isUiOwnerFrame()) composerMenuQuery(msg); break;
           case 'insertComposerText': insertComposerText(msg.text, msg.append !== false); break;
           case 'appendComposerText': insertComposerText(msg.text, msg.append !== false); break;
           case 'attachPickedFile': attachPickedFile(msg); break;
@@ -6525,6 +7740,11 @@ function removePickedAttachments(msg) {
     function writeEditorText(editor, text) {
       if (!editor) return;
       if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') { setReactInputValue(editor, text); return; }
+      if (!text) {
+        // insertText('') is a no-op for Lexical; a beforeinput delete over a select-all clears it.
+        if (editorSelectAll(editor)) deleteSelectionViaBeforeInput(editor);
+        return;
+      }
       try { editor.focus(); } catch (e) {}
       var hasSelection = false;
       try {

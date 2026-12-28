@@ -15,11 +15,16 @@ import org.json.JSONObject
  * origin (snapshot check on the JavaBridge thread + main-thread WebView URL re-check).
  * Top-level class holds only the application Context, so it can never leak an Activity.
  */
-class AndroidBridge(private val appContext: android.content.Context) {
+class AndroidBridge(
+    private val appContext: android.content.Context,
+    private val accountId: String = AccountRegistry.DEFAULT_ACCOUNT_ID
+) {
+
+    private fun isActiveAccount(): Boolean = accountId == WebViewHolder.activeAccountId
 
     @JavascriptInterface
     fun requestReload() {
-        if (!isCallerOfficial()) {
+        if (!isActiveAccount() || !isCallerOfficial()) {
             Log.w(TAG, "requestReload rejected: non-official caller")
             return
         }
@@ -58,7 +63,7 @@ class AndroidBridge(private val appContext: android.content.Context) {
 
     @JavascriptInterface
     fun updateTheme(isDark: Boolean, backgroundColor: String?) {
-        if (!isCallerOfficial()) return
+        if (!isActiveAccount() || !isCallerOfficial()) return
         mainHandler.post {
             if (!WebViewHolder.isOfficialPage()) return@post
             AppPrefs.saveTheme(appContext, false, android.graphics.Color.WHITE)
@@ -69,7 +74,7 @@ class AndroidBridge(private val appContext: android.content.Context) {
     /** Receives the JSON snapshot exported by snapshot_extract.js (official origin only). */
     @JavascriptInterface
     fun saveChatSnapshot(json: String?) {
-        if (!isCallerOfficial()) return
+        if (!isCallerOfficial() || WebViewHolder.portBridgeActive) return
         if (json.isNullOrBlank() || json.length > 300_000) return
         ChatSnapshotStore.saveAsync(appContext, json)
     }
@@ -77,7 +82,7 @@ class AndroidBridge(private val appContext: android.content.Context) {
     /** Called by injected JS once the official page has rendered interactive content. */
     @JavascriptInterface
     fun notifyPageInteractive(conversationId: String?) {
-        if (!isCallerOfficial()) return
+        if (!isCallerOfficial() || WebViewHolder.portBridgeActive) return
         val cid = conversationId.orEmpty().trim().take(64)
         mainHandler.post {
             pageInteractiveListener?.invoke(cid)
@@ -162,7 +167,7 @@ class AndroidBridge(private val appContext: android.content.Context) {
     /** Structured web action Ack from the official page (main thread, official origin only). */
     @JavascriptInterface
     fun onWebActionAck(json: String?) {
-        if (!isCallerOfficial()) return
+        if (!isCallerOfficial() || WebViewHolder.portBridgeActive) return
         val raw = json?.trim().orEmpty()
         if (raw.isEmpty() || raw.length > 16_384) return
         mainHandler.post {
@@ -174,7 +179,7 @@ class AndroidBridge(private val appContext: android.content.Context) {
     /** Native-mirrored web dialog / approval / ask-question payload from web_dialog_bridge.js. */
     @JavascriptInterface
     fun onWebDialog(json: String?) {
-        if (!isCallerOfficial()) return
+        if (!isCallerOfficial() || WebViewHolder.portBridgeActive) return
         val raw = json?.trim().orEmpty()
         if (raw.isEmpty() || raw.length > 32_768) return
         mainHandler.post {
@@ -186,12 +191,36 @@ class AndroidBridge(private val appContext: android.content.Context) {
     /** Notifies Android when a previously mirrored web dialog has closed in DOM. */
     @JavascriptInterface
     fun onWebDialogClosed(json: String?) {
-        if (!isCallerOfficial()) return
+        if (!isCallerOfficial() || WebViewHolder.portBridgeActive) return
         val raw = json?.trim().orEmpty()
         if (raw.isEmpty() || raw.length > 4_096) return
         mainHandler.post {
             if (!WebViewHolder.isOfficialPage()) return@post
             try { webDialogClosedListener?.invoke(raw) } catch (_: Throwable) {}
+        }
+    }
+
+    /** Mirrored Marketplace plugin detail payload scraped from the official Plugins detail page. */
+    @JavascriptInterface
+    fun onMarketPluginDetail(json: String?) {
+        if (!isCallerOfficial() || WebViewHolder.portBridgeActive) return
+        val raw = json?.trim().orEmpty()
+        if (raw.isEmpty() || raw.length > 196_608) return
+        mainHandler.post {
+            if (!WebViewHolder.isOfficialPage()) return@post
+            try { marketPluginDetailListener?.invoke(raw) } catch (_: Throwable) {}
+        }
+    }
+
+    /** Result of clicking the Add button on a Marketplace plugin detail page. */
+    @JavascriptInterface
+    fun onMarketPluginAddResult(json: String?) {
+        if (!isCallerOfficial() || WebViewHolder.portBridgeActive) return
+        val raw = json?.trim().orEmpty()
+        if (raw.isEmpty() || raw.length > 8_192) return
+        mainHandler.post {
+            if (!WebViewHolder.isOfficialPage()) return@post
+            try { marketPluginAddResultListener?.invoke(raw) } catch (_: Throwable) {}
         }
     }
 
@@ -283,9 +312,25 @@ class AndroidBridge(private val appContext: android.content.Context) {
         /** Invoked on main thread when web_dialog_bridge.js detects a web modal or ask-question card. */
         @Volatile
         var webDialogListener: ((String) -> Unit)? = null
+        /** Computer list JSON from instances_tap.js (official ListInstances poll). */
+        @Volatile var instancesListener: ((String) -> Unit)? = null
+        /** Official / and @ menu items for a native composer token (shell_ui.js composerMenuQuery). */
+        @Volatile var composerMenuListener: ((String) -> Unit)? = null
+        /** `error` of the latest shell actionResult; read inside shellActionResultListener. */
+        @Volatile var lastShellActionError: String = ""
+        /** DOM dump JSON from dom_dump.js; second arg = came from a sub-frame (the app iframe). */
+        @Volatile var domDumpListener: ((String, Boolean) -> Unit)? = null
 
         /** Invoked on main thread when a mirrored web dialog closes in the DOM. */
         @Volatile
         var webDialogClosedListener: ((String) -> Unit)? = null
+
+        /** Invoked on main thread with scraped Marketplace plugin detail JSON. */
+        @Volatile
+        var marketPluginDetailListener: ((String) -> Unit)? = null
+
+        /** Invoked on main thread when a Marketplace plugin Add action completes. */
+        @Volatile
+        var marketPluginAddResultListener: ((String) -> Unit)? = null
     }
 }

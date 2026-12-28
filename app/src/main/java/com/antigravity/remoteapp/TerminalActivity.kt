@@ -146,9 +146,9 @@ class TerminalActivity : AppCompatActivity() {
     private var mutedColor = 0xFF8B949E.toInt()
     private var secondaryBg = 0xFF30363D.toInt()
     private val accent = 0xFF1A73E8.toInt()
-    private val consoleColor = 0xFFF7FAFF.toInt()
-    private val consoleFg = 0xFF17212E.toInt()
-    private val consoleBorder = 0xFFCFE0FA.toInt()
+    private val consoleColor = 0xFFF8F9FA.toInt()
+    private val consoleFg = 0xFF1F1F1F.toInt()
+    private val consoleBorder = 0xFFE6EAF0.toInt()
     private val stopRed = 0xFFD93025.toInt()
 
     private val pollRunnable = object : Runnable {
@@ -171,11 +171,11 @@ class TerminalActivity : AppCompatActivity() {
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         nightTheme = false
-        bgColor = 0xFFEBF3FF.toInt()
+        bgColor = 0xFFFFFFFF.toInt()
         panelColor = 0xFFFFFFFF.toInt()
-        textColor = 0xFF17212E.toInt()
-        mutedColor = 0xFF52647C.toInt()
-        secondaryBg = 0xFFDCEAFF.toInt()
+        textColor = 0xFF1F1F1F.toInt()
+        mutedColor = 0xFF5F6368.toInt()
+        secondaryBg = 0xFFF1F3F4.toInt()
 
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
@@ -361,7 +361,7 @@ class TerminalActivity : AppCompatActivity() {
             }
             background = rounded(
                 if (nightTheme) 0xFF1B2332.toInt() else consoleColor,
-                dp(18).toFloat(),
+                dp(22).toFloat(),
                 if (nightTheme) 0xFF2B374D.toInt() else consoleBorder
             )
             clipToOutline = true
@@ -519,8 +519,9 @@ class TerminalActivity : AppCompatActivity() {
             imeOptions = EditorInfo.IME_ACTION_SEND
             maxLines = 2
             isSingleLine = true
-            background = rounded(panelColor, dp(22).toFloat(), if (nightTheme) 0xFF2B374D.toInt() else consoleBorder)
-            setPadding(dp(16), dp(11), dp(16), dp(11))
+            background = rounded(panelColor, dp(26).toFloat(), if (nightTheme) 0xFF2B374D.toInt() else 0xFFE0E5EC.toInt())
+            elevation = dp(2).toFloat()
+            setPadding(dp(18), dp(12), dp(18), dp(12))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnEditorActionListener { _, actionId, event ->
                 if (actionId == EditorInfo.IME_ACTION_SEND ||

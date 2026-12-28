@@ -32,6 +32,9 @@ app/src/main/java/com/antigravity/remoteapp/BridgeAutoDiscovery.kt
 app/src/main/java/com/antigravity/remoteapp/BridgeClient.kt
 app/src/main/java/com/antigravity/remoteapp/BridgePairParser.kt
 app/src/main/java/com/antigravity/remoteapp/ChatSnapshotStore.kt
+app/src/main/java/com/antigravity/remoteapp/TranscriptMerge.kt
+app/src/main/java/com/antigravity/remoteapp/ConnectionSupervisor.kt
+app/src/main/java/com/antigravity/remoteapp/Backoff.kt
 app/src/main/java/com/antigravity/remoteapp/ConnectionSettingsView.kt
 app/src/main/java/com/antigravity/remoteapp/ConversationsView.kt
 app/src/main/java/com/antigravity/remoteapp/DataStorageSettingsView.kt
@@ -130,6 +133,7 @@ templates/fcm-config.template.json
 templates/fcm-service-account.template.json
 app/src/main/java/com/antigravity/remoteapp/NativeAutomationsView.kt
 pc/install_plugin.py
+pc/open_pair_window.py
 plugin/antigravity-remote-bridge/plugin.json
 plugin/antigravity-remote-bridge/mcp_config.json
 plugin/antigravity-remote-bridge/mcp/remote_bridge_mcp.py
@@ -139,6 +143,8 @@ app/src/main/assets/meow3.html
 app/src/main/assets/preload/automations_ui.json
 app/src/main/assets/preload/plugins_ui.json
 app/src/main/assets/web_dialog_bridge.js
+app/src/main/assets/instances_tap.js
+app/src/main/assets/dom_dump.js
 app/src/main/java/com/antigravity/remoteapp/AvatarCrossfadeLayer.kt
 app/src/main/java/com/antigravity/remoteapp/ComposerSuggestionController.kt
 app/src/main/java/com/antigravity/remoteapp/ComposerTokenSpan.kt
@@ -204,3 +210,18 @@ app/src/main/res/drawable/ic_review.xml
 app/src/main/res/drawable/ic_thumb_down.xml
 app/src/main/res/drawable/ic_thumb_up.xml
 app/src/main/res/drawable/ic_undo.xml
+# --- Incremental additions for v0.4.0 ---
+app/src/main/java/com/antigravity/remoteapp/AccountRegistry.kt
+app/src/main/java/com/antigravity/remoteapp/ConversationBitmapCache.kt
+app/src/main/java/com/antigravity/remoteapp/CronScheduleHelper.kt
+app/src/main/java/com/antigravity/remoteapp/DashedWordTextView.kt
+app/src/main/java/com/antigravity/remoteapp/NativePluginsView.kt
+app/src/main/java/com/antigravity/remoteapp/UiPluginPanelView.kt
+app/src/main/res/drawable/ic_chevron_down_obtuse.xml
+app/src/main/res/drawable/ic_settings_browser.xml
+app/src/main/res/drawable/ic_settings_models.xml
+app/src/main/res/drawable/ic_settings_usage.xml
+pc/automations_store.py
+pc/plugins_store.py
+pc/powertools_dashboard.html
+pc/powertools_dashboard.mjs

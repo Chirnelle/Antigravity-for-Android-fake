@@ -38,6 +38,10 @@ class DataStorageSettingsView(context: Context) : ShellSubPageView(context, "Dat
     private val clearDownloadsRow = ShellRowView(context, palette, R.drawable.ic_folder, "Clear downloaded files", "Manual one-click cleanup in public Downloads/Antigravity by time range", showChevron = true)
     private val deleteTextRow = ShellRowView(context, palette, R.drawable.ic_diagnostics, "Delete all text messages", "Manual only · clears local conversation text cache (never auto-deleted)", showChevron = true)
 
+    private val domDumpRow = ShellRowView(context, palette, R.drawable.ic_diagnostics, context.getString(R.string.dom_dump_title), "Saves the official page's element tree to Download/Antigravity for debugging", showChevron = true)
+    /** Debug: export the official page DOM (outer page + app iframe) to Downloads. */
+    var onDomDumpRequested: (() -> Unit)? = null
+
     private val noteView = TextView(context)
     private var lastSummary: LocalStorageManager.StorageSummary? = null
 
@@ -68,10 +72,11 @@ class DataStorageSettingsView(context: Context) : ShellSubPageView(context, "Dat
         networkRow.setOnClickListener { pickNetworkPolicy() }
         retentionRow.setOnClickListener { pickRetentionDays() }
         runCleanupRow.setOnClickListener {
-            val freed = LocalStorageManager.pruneExpiredCache(appContext)
-            val msg = if (freed > 0L) "Freed ${LocalStorageManager.formatBytes(freed)}" else "No expired files to remove"
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-            refreshStorageStats()
+            runIo({ LocalStorageManager.pruneExpiredCache(appContext) }) { freed ->
+                val msg = if (freed > 0L) "Freed ${LocalStorageManager.formatBytes(freed)}" else "No expired files to remove"
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                refreshStorageStats()
+            }
         }
         clearDownloadsRow.setOnClickListener { showDownloadCleanupRangePicker() }
         deleteTextRow.setOnClickListener { confirmDeleteAllTextMessages() }
@@ -99,6 +104,10 @@ class DataStorageSettingsView(context: Context) : ShellSubPageView(context, "Dat
         manualCard.addView(clearDownloadsRow)
         addCardDivider(manualCard)
         manualCard.addView(deleteTextRow)
+
+        domDumpRow.setOnClickListener { onDomDumpRequested?.invoke() }
+        val debugCard = addCardSection("Debug")
+        debugCard.addView(domDumpRow)
 
         noteView.apply {
             text = "Only files downloaded by this app into Download/Antigravity can be cleaned up here; other apps' or personal files are never touched. " +
@@ -130,8 +139,19 @@ class DataStorageSettingsView(context: Context) : ShellSubPageView(context, "Dat
         networkRow.alpha = if (enabled) 1f else 0.5f
     }
 
+    /** Runs disk work off the UI thread (file walks / MediaStore queries can take seconds). */
+    private fun <T> runIo(work: () -> T, onDone: (T) -> Unit) {
+        Thread({
+            val result = try { work() } catch (e: Exception) { null }
+            post { if (result != null && isAttachedToWindow) onDone(result) }
+        }, "storage-io").apply { isDaemon = true }.start()
+    }
+
     private fun refreshStorageStats() {
-        val summary = LocalStorageManager.scanStorage(appContext)
+        runIo({ LocalStorageManager.scanStorage(appContext) }) { applyStorageSummary(it) }
+    }
+
+    private fun applyStorageSummary(summary: LocalStorageManager.StorageSummary) {
         lastSummary = summary
         usageRow.updateSummary(
             "${LocalStorageManager.formatBytes(summary.totalBytes)} total · " +
@@ -178,9 +198,10 @@ class DataStorageSettingsView(context: Context) : ShellSubPageView(context, "Dat
             negativeLabel = "Cancel",
             isDestructive = true
         ) {
-            val freed = LocalStorageManager.clearTemporaryCache(appContext)
-            Toast.makeText(context, "Cleared ${LocalStorageManager.formatBytes(freed)}", Toast.LENGTH_SHORT).show()
-            refreshStorageStats()
+            runIo({ LocalStorageManager.clearTemporaryCache(appContext) }) { freed ->
+                Toast.makeText(context, "Cleared ${LocalStorageManager.formatBytes(freed)}", Toast.LENGTH_SHORT).show()
+                refreshStorageStats()
+            }
         }
     }
 

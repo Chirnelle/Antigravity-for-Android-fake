@@ -34,6 +34,16 @@ class MeowCatView @JvmOverloads constructor(
     private val baseY = 54f * density
     private val sleepDropY = 4f * cell
     private val petSlop = 6f * density
+    private val petLingerDelayMs = 1200L
+    private val petLingerShortDelayMs = 300L
+    private val petLongThresholdMs = 2000L
+    private var petStartedAt = 0L
+    private var petLingerRunnable: Runnable? = null
+
+    private fun cancelPetLinger() {
+        petLingerRunnable?.let { removeCallbacks(it) }
+        petLingerRunnable = null
+    }
     private val paint = Paint().apply { isAntiAlias = false }
 
     private val sound = MeowSoundEngine(context)
@@ -170,6 +180,13 @@ class MeowCatView @JvmOverloads constructor(
                     startReaction(t)
                     return true
                 }
+                val wasLingeringPet = petLingerRunnable != null && (state == State.PETTING || state == State.SLEEP_PETTING)
+                cancelPetLinger()
+                if (wasLingeringPet) {
+                    movedForPet = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
                 setState(State.PRESSED, t)
                 parent?.requestDisallowInterceptTouchEvent(true)
                 return true
@@ -184,6 +201,7 @@ class MeowCatView @JvmOverloads constructor(
                 if (step > 0.2f) lastInteractionAt = t
                 if (!movedForPet && dist(x - downX, y - downY) > petSlop) {
                     movedForPet = true
+                    if (petStartedAt == 0L) petStartedAt = t
                     if (state == State.SLEEPING) setState(State.SLEEP_PETTING, t) else setState(State.PETTING, t)
                     sound.startPurr()
                     nextHeartAt = t
@@ -194,15 +212,34 @@ class MeowCatView @JvmOverloads constructor(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (!headHit) return false
                 val t = now()
-                sound.stopPurr()
                 when (state) {
-                    State.SLEEP_PETTING -> setState(State.SLEEPING, t)
-                    State.PETTING -> setState(State.IDLE, t)
+                    State.SLEEP_PETTING, State.PETTING -> {
+                        val targetEndState = if (state == State.SLEEP_PETTING) State.SLEEPING else State.IDLE
+                        val delayMs = if (petStartedAt > 0L && t - petStartedAt <= petLongThresholdMs) {
+                            petLingerShortDelayMs
+                        } else {
+                            petLingerDelayMs
+                        }
+                        cancelPetLinger()
+                        val endTask = Runnable {
+                            petLingerRunnable = null
+                            petStartedAt = 0L
+                            sound.stopPurr()
+                            if (state == State.PETTING || state == State.SLEEP_PETTING) {
+                                setState(targetEndState, now())
+                            }
+                        }
+                        petLingerRunnable = endTask
+                        postDelayed(endTask, delayMs)
+                    }
                     State.PRESSED -> {
+                        sound.stopPurr()
                         setState(State.IDLE, t)
                         if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
                     }
-                    else -> {}
+                    else -> {
+                        sound.stopPurr()
+                    }
                 }
                 headHit = false
                 parent?.requestDisallowInterceptTouchEvent(false)

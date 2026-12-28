@@ -19,6 +19,7 @@ pc/fcm_devices.json
 pc/fcm-client-config.json
 pc/device_token.txt
 pc/bridge-token.txt
+pc/pair-window.flag
 pc/bridge-tunnel-url.txt
 pc/bridge-tunnel-status.json
 pc/bridge-host-state.json
@@ -39,3 +40,10 @@ captures/
 
 __pycache__/
 *.pyc
+
+# Debug DOM exports (may contain conversation titles)
+ag-dom-*.json
+
+# Local device-test outputs and the agent prompt that produces them
+test-artifacts/
+windows-agent-test-prompt.md

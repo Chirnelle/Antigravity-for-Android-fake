@@ -51,8 +51,53 @@ object AppPrefs {
     fun isSnapshotPreviewEnabled(context: Context): Boolean =
         get(context).getBoolean(KEY_SNAPSHOT_PREVIEW_ENABLED, true)
 
-    fun bridgeUrl(context: Context): String =
-        get(context).getString(KEY_BRIDGE_URL, "").orEmpty().trim()
+    private fun accountBridgeUrlKey(accountId: String): String = "acct_${accountId}_bridge_url"
+    private fun accountBridgeTokenEncKey(accountId: String): String = "acct_${accountId}_bridge_token_enc"
+    private const val KEY_BRIDGE_LAN_URL = "bridge_lan_url"
+    private const val KEY_BRIDGE_TUNNEL_URL = "bridge_tunnel_url"
+
+    fun bridgeLanUrl(context: Context): String =
+        get(context).getString(KEY_BRIDGE_LAN_URL, "").orEmpty().trim()
+
+    fun saveBridgeLanUrl(context: Context, url: String) {
+        get(context).edit().putString(KEY_BRIDGE_LAN_URL, url.trim().trimEnd('/')).apply()
+    }
+
+    fun bridgeTunnelUrl(context: Context): String =
+        get(context).getString(KEY_BRIDGE_TUNNEL_URL, "").orEmpty().trim()
+
+    fun saveBridgeTunnelUrl(context: Context, url: String) {
+        get(context).edit().putString(KEY_BRIDGE_TUNNEL_URL, url.trim().trimEnd('/')).apply()
+    }
+
+    fun bridgeUrl(context: Context, accountId: String = AccountRegistry.activeAccountId(context)): String {
+        val prefs = get(context)
+        if (accountId != AccountRegistry.DEFAULT_ACCOUNT_ID && accountId.isNotBlank()) {
+            val scoped = prefs.getString(accountBridgeUrlKey(accountId), "").orEmpty().trim()
+            if (scoped.isNotEmpty()) return scoped
+        }
+        return prefs.getString(KEY_BRIDGE_URL, "").orEmpty().trim()
+    }
+
+    fun saveBridgeUrl(context: Context, url: String, accountId: String = AccountRegistry.activeAccountId(context)) {
+        val trimmed = url.trim()
+        val editor = get(context).edit()
+        if (accountId != AccountRegistry.DEFAULT_ACCOUNT_ID && accountId.isNotBlank()) {
+            if (trimmed.isEmpty()) editor.remove(accountBridgeUrlKey(accountId))
+            else editor.putString(accountBridgeUrlKey(accountId), trimmed)
+        } else {
+            editor.putString(KEY_BRIDGE_URL, trimmed)
+        }
+        editor.apply()
+    }
+
+    fun clearAccountBridge(context: Context, accountId: String) {
+        if (accountId == AccountRegistry.DEFAULT_ACCOUNT_ID || accountId.isBlank()) return
+        get(context).edit()
+            .remove(accountBridgeUrlKey(accountId))
+            .remove(accountBridgeTokenEncKey(accountId))
+            .apply()
+    }
 
     fun isAllowPrivateHttp(context: Context): Boolean =
         get(context).getBoolean(KEY_ALLOW_PRIVATE_HTTP, true)
@@ -61,14 +106,32 @@ object AppPrefs {
         get(context).getBoolean(KEY_TERMINAL_LOCAL_ECHO, false)
 
     /** Returns the bridge token, transparently migrating legacy plaintext storage. */
-    fun bridgeToken(context: Context): String {
+    fun bridgeToken(context: Context, accountId: String = AccountRegistry.activeAccountId(context)): String {
         val prefs = get(context)
+        if (accountId != AccountRegistry.DEFAULT_ACCOUNT_ID && accountId.isNotBlank()) {
+            val scopedEnc = prefs.getString(accountBridgeTokenEncKey(accountId), "").orEmpty().trim()
+            if (scopedEnc.isNotEmpty()) {
+                when (val r = SecretStore.decryptChecked(scopedEnc)) {
+                    is SecretStore.DecryptResult.Ok -> if (r.value.isNotBlank()) return r.value.trim()
+                    SecretStore.DecryptResult.Transient -> return ""
+                    SecretStore.DecryptResult.Permanent -> prefs.edit().remove(accountBridgeTokenEncKey(accountId)).apply()
+                }
+            }
+        }
         val enc = prefs.getString(KEY_BRIDGE_TOKEN_ENC, "").orEmpty().trim()
         if (enc.isNotEmpty()) {
-            val decrypted = SecretStore.decrypt(enc)
-            if (!decrypted.isNullOrEmpty()) return decrypted.trim()
-            Log.w(TAG, "Stored encrypted bridge token could not be decrypted; clearing")
-            prefs.edit().remove(KEY_BRIDGE_TOKEN_ENC).apply()
+            when (val r = SecretStore.decryptChecked(enc)) {
+                is SecretStore.DecryptResult.Ok -> if (r.value.isNotBlank()) return r.value.trim()
+                SecretStore.DecryptResult.Transient -> {
+                    // A one-off Keystore error must not unpair the device: keep the blob.
+                    Log.w(TAG, "Bridge token decrypt failed transiently; keeping stored token")
+                    return ""
+                }
+                SecretStore.DecryptResult.Permanent -> {
+                    Log.w(TAG, "Stored encrypted bridge token is unrecoverable; clearing")
+                    prefs.edit().remove(KEY_BRIDGE_TOKEN_ENC).apply()
+                }
+            }
         }
         val legacy = prefs.getString(KEY_BRIDGE_TOKEN, "").orEmpty().trim()
         if (legacy.isNotEmpty()) {
@@ -78,9 +141,20 @@ object AppPrefs {
         return ""
     }
 
-    fun saveBridgeToken(context: Context, token: String) {
+    fun saveBridgeToken(context: Context, token: String, accountId: String = AccountRegistry.activeAccountId(context)) {
         val trimmed = token.trim()
         val editor = get(context).edit()
+        if (accountId != AccountRegistry.DEFAULT_ACCOUNT_ID && accountId.isNotBlank()) {
+            val key = accountBridgeTokenEncKey(accountId)
+            if (trimmed.isEmpty()) {
+                editor.remove(key)
+            } else {
+                val enc = SecretStore.encrypt(trimmed)
+                if (enc != null) editor.putString(key, enc)
+            }
+            editor.apply()
+            return
+        }
         if (trimmed.isEmpty()) {
             editor.remove(KEY_BRIDGE_TOKEN_ENC).remove(KEY_BRIDGE_TOKEN).apply()
             return

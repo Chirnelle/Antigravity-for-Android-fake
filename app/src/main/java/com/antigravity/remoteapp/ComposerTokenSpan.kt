@@ -11,18 +11,33 @@ import android.widget.EditText
 import org.json.JSONArray
 import org.json.JSONObject
 
-class ComposerTokenSpan(val kind: String, val value: String, val label: String) : ReplacementSpan() {
+/**
+ * A / command or @ mention chip in the native composer.
+ * [category] is the official drill-down row the item was listed under (e.g. "Conversation"),
+ * [query] the text typed after the trigger when the official menu listed it; shell_ui.js
+ * replays both to pick the same item in the official composer.
+ */
+class ComposerTokenSpan(
+    val kind: String,
+    val value: String,
+    val label: String,
+    val category: String = "",
+    val query: String = ""
+) : ReplacementSpan() {
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is ComposerTokenSpan) return false
-        return kind == other.kind && value == other.value && label == other.label
+        return kind == other.kind && value == other.value && label == other.label &&
+            category == other.category && query == other.query
     }
 
     override fun hashCode(): Int {
         var result = kind.hashCode()
         result = 31 * result + value.hashCode()
         result = 31 * result + label.hashCode()
+        result = 31 * result + category.hashCode()
+        result = 31 * result + query.hashCode()
         return result
     }
 
@@ -41,9 +56,10 @@ class ComposerTokenSpan(val kind: String, val value: String, val label: String) 
         val w = paint.measureText(label).toInt() + pad * 2
         val inset = (((bottom - top) - paint.textSize * 1.3f) / 2f).coerceAtLeast(0f)
         val radius = paint.textSize * 0.45f
-        paint.color = if (kind == "command") 0xFF1F2937.toInt() else 0xFF2B2D31.toInt()
+        // Blue rounded chip (was dark): light blue fill + Google blue text for / commands and @ mentions.
+        paint.color = 0xFFD3E3FD.toInt()
         canvas.drawRoundRect(RectF(x, top + inset, x + w, bottom - inset), radius, radius, paint)
-        paint.color = 0xFFF2F2F7.toInt()
+        paint.color = 0xFF0B57D0.toInt()
         canvas.drawText(label, x + pad, y.toFloat(), paint)
         paint.color = origColor
         paint.typeface = origTypeface
@@ -71,6 +87,8 @@ object ComposerTokenUtils {
             o.put("kind", hit.span.kind)
             o.put("value", hit.span.value)
             o.put("label", hit.span.label)
+            if (hit.span.category.isNotEmpty()) o.put("category", hit.span.category)
+            if (hit.span.query.isNotEmpty()) o.put("query", hit.span.query)
             o.put("start", hit.start)
             o.put("end", hit.end)
             arr.put(o)
@@ -103,7 +121,9 @@ object ComposerTokenUtils {
                     val span = ComposerTokenSpan(
                         o.optString("kind"),
                         o.optString("value"),
-                        o.optString("label")
+                        o.optString("label"),
+                        o.optString("category"),
+                        o.optString("query")
                     )
                     builder.setSpan(span, st, en, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }

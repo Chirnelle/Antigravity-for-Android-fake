@@ -103,6 +103,15 @@ internal class VerticalAuraRenderer {
         }
     }
 
+    /**
+     * Depth (in units of the glow's height) of a downward-dipping circular-arc top edge:
+     * 0 = flat top (cat page), >0 = edges higher than the centre (conversations pull-to-refresh).
+     */
+    var arcDepth: Float = 0f
+
+    /** Optional visibility/intensity multiplier (1.0 = default cat page, >1.0 = stronger pull-to-refresh glow). */
+    var intensityBoost: Float = 1.0f
+
     fun draw(
         canvas: Canvas,
         width: Float,
@@ -118,7 +127,11 @@ internal class VerticalAuraRenderer {
         val growth = grow.coerceIn(0f, 1f)
         if (strength <= MIN_VISIBLE_REVEAL || growth <= MIN_VISIBLE_REVEAL) return
         scheduleAmbient(time)
-        backend.draw(canvas, width, height, time, strength, pull.coerceIn(0f, 1f), growth, disperse.coerceIn(0f, 1f), ripples)
+        backend.draw(
+            canvas, width, height, time, strength,
+            pull.coerceIn(0f, 1f), growth, disperse.coerceIn(0f, 1f),
+            arcDepth.coerceIn(0f, 0.6f), intensityBoost.coerceIn(0.5f, 2.2f), ripples
+        )
     }
 
     private interface Backend {
@@ -131,6 +144,8 @@ internal class VerticalAuraRenderer {
             pull: Float,
             grow: Float,
             disperse: Float,
+            arc: Float,
+            boost: Float,
             ripples: FloatArray
         )
     }
@@ -159,14 +174,16 @@ internal class VerticalAuraRenderer {
             pull: Float,
             grow: Float,
             disperse: Float,
+            arc: Float,
+            boost: Float,
             ripples: FloatArray
         ) {
             val p = paint ?: run {
-                fallback.draw(canvas, width, height, time, reveal, pull, grow, disperse, ripples)
+                fallback.draw(canvas, width, height, time, reveal, pull, grow, disperse, arc, boost, ripples)
                 return
             }
             val runtimeShader = p.shader as? RuntimeShader ?: run {
-                fallback.draw(canvas, width, height, time, reveal, pull, grow, disperse, ripples)
+                fallback.draw(canvas, width, height, time, reveal, pull, grow, disperse, arc, boost, ripples)
                 return
             }
             runtimeShader.setFloatUniform("uSize", width, height)
@@ -175,6 +192,8 @@ internal class VerticalAuraRenderer {
             runtimeShader.setFloatUniform("uPull", pull)
             runtimeShader.setFloatUniform("uGrow", grow)
             runtimeShader.setFloatUniform("uDisperse", disperse)
+            runtimeShader.setFloatUniform("uArc", arc)
+            runtimeShader.setFloatUniform("uBoost", boost)
             runtimeShader.setFloatUniform("uRipple0", ripples[0], ripples[1], ripples[2], ripples[3])
             runtimeShader.setFloatUniform("uRipple1", ripples[4], ripples[5], ripples[6], ripples[7])
             runtimeShader.setFloatUniform("uRipple2", ripples[8], ripples[9], ripples[10], ripples[11])
@@ -193,6 +212,8 @@ uniform float uReveal;
 uniform float uPull;
 uniform float uGrow;
 uniform float uDisperse;
+uniform float uArc;
+uniform float uBoost;
 uniform float4 uRipple0;
 uniform float4 uRipple1;
 uniform float4 uRipple2;
@@ -358,7 +379,10 @@ half4 main(float2 fragCoord) {
     // while the aurora pattern itself drifts slightly upward as it matures.
     float growFront = grow * 1.15;
     float growEdgeStart = max(growFront - 0.28, 0.0);
-    float growMask = 1.0 - smoothstep(growEdgeStart, growFront, yNorm);
+    // Concave (downward-dipping) arc top edge: shift y by a circular bulge, largest at x=0.5.
+    float arcC = uv.x * 2.0 - 1.0;
+    float yEdge = yNorm + uArc * sqrt(max(1.0 - arcC * arcC, 0.0));
+    float growMask = 1.0 - smoothstep(growEdgeStart, growFront, yEdge);
     if (growMask <= 0.0005) {
         return half4(0.0, 0.0, 0.0, 0.0);
     }
@@ -397,9 +421,11 @@ half4 main(float2 fragCoord) {
     float lowerFloor = floorMask * densityMin;
     float dynamicGain = mix(0.80, 1.20, densityWave) * pullGain;
 
-    float heightFade = 1.0 - smoothstep(mix(0.74, 0.58, disperse), 1.0, yNorm);
-    float alpha = lowerFloor + (densityMax - lowerFloor) * (1.0 - exp(-rawSignal * dynamicGain));
-    alpha = clamp(alpha * reveal * heightFade * growMask * disperseFade, 0.0, densityMax);
+    float boost = clamp(uBoost, 0.5, 2.2);
+    float heightFade = 1.0 - smoothstep(mix(0.74, 0.58, disperse), 1.0, yEdge);
+    float maxAlpha = min(0.72, densityMax * boost);
+    float alpha = lowerFloor * boost + (maxAlpha - lowerFloor * boost) * (1.0 - exp(-rawSignal * dynamicGain * (0.85 + 0.15 * boost)));
+    alpha = clamp(alpha * reveal * heightFade * growMask * disperseFade, 0.0, maxAlpha);
 
     // Diffuse blue glow using the same aurora palette; widens and dissipates on exit.
     float mistNoise = 0.70 + 0.30 * fbm2(float2(uv.x * 3.2 + t * 0.14, yNorm * 2.6 - t * 0.09));
@@ -407,15 +433,15 @@ half4 main(float2 fragCoord) {
     float mistBreath = 0.84 + 0.16 * sin(t * 0.85 + uv.x * 3.2);
     float mistGrow = mix(0.45, 1.0, smoothstep(0.0, 0.62, grow));
     float mistAlpha = clamp(
-        0.215 * (0.62 + 0.38 * clamp(uPull, 0.0, 1.0)) * mistSpread * mistNoise * mistBreath * mistGrow * heightFade * reveal * disperseFade,
+        0.215 * boost * (0.62 + 0.38 * clamp(uPull, 0.0, 1.0)) * mistSpread * mistNoise * mistBreath * mistGrow * heightFade * reveal * disperseFade,
         0.0,
-        0.24
+        min(0.42, 0.24 * boost)
     );
     float3 mistColor = mix(cBase, cBeam, 0.25);
 
     // Premultiplied RGBA overlay over white UI.
     float3 prem = tint * alpha + mistColor * mistAlpha;
-    float outAlpha = clamp(alpha + mistAlpha, 0.0, 0.58);
+    float outAlpha = clamp(alpha + mistAlpha, 0.0, min(0.84, 0.58 * boost));
     return half4(half(prem.x), half(prem.y), half(prem.z), half(outAlpha));
 }
 """
@@ -435,6 +461,8 @@ half4 main(float2 fragCoord) {
             pull: Float,
             grow: Float,
             disperse: Float,
+            arc: Float,
+            boost: Float,
             ripples: FloatArray
         ) {
             val visible = (reveal * reveal * (3f - 2f * reveal)).coerceIn(0f, 1f)
@@ -445,7 +473,7 @@ half4 main(float2 fragCoord) {
             val extent = (height * (0.26f + 0.105f * pull) * (0.42f + 0.58f * visible) * (0.18f + 0.82f * grown) * (1f + 0.35f * disp)).coerceAtMost(height / 3f)
             if (extent <= 0.5f) return
             val top = height - extent
-            val aBase = (0.54f * visible * (0.35f + 0.65f * grown) * disperseFade * 255f).toInt().coerceIn(0, 255)
+            val aBase = (0.54f * boost * visible * (0.35f + 0.65f * grown) * disperseFade * 255f).toInt().coerceIn(0, 225)
             val colors = intArrayOf(
                 Color.argb((aBase * 0.92f).toInt().coerceIn(0, 255), 56, 189, 248),
                 Color.argb((aBase * 0.66f).toInt().coerceIn(0, 255), 96, 165, 250),

@@ -6,6 +6,18 @@
  */
 (function () {
   if (window.__agWebDialogBridgeLoaded) return;
+  // Prefer the origin-checked agShellPort (Android reports sourceOrigin/isMainFrame);
+  // AndroidBridge is only a fallback for WebViews without WEB_MESSAGE_LISTENER.
+  function __agPortSend(type, data) {
+    try {
+      if (window.agShellPort && typeof window.agShellPort.postMessage === 'function') {
+        window.agShellPort.postMessage(JSON.stringify({ type: type, data: data }));
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   window.__agWebDialogBridgeLoaded = true;
 
   var dialogSeq = 0;
@@ -64,8 +76,10 @@
     dismissEl = null;
     if (notify && prevId) {
       try {
-        if (window.AndroidBridge && typeof window.AndroidBridge.onWebDialogClosed === 'function') {
-          window.AndroidBridge.onWebDialogClosed(JSON.stringify({ id: prevId }));
+        var closedJson = JSON.stringify({ id: prevId });
+        if (!__agPortSend('webDialogClosed', closedJson) &&
+            window.AndroidBridge && typeof window.AndroidBridge.onWebDialogClosed === 'function') {
+          window.AndroidBridge.onWebDialogClosed(closedJson);
         }
       } catch (e) {}
     }
@@ -209,6 +223,41 @@
     if (!opts.length) return null;
     var writeEl = container && container.querySelector('[data-testid="ask-question-writein"] input, [data-testid="ask-question-writein"] textarea, [data-testid="ask-question-writein"]');
     var disEl = container && container.querySelector('[data-testid="ask-question-dismiss-button"]');
+    var prevEl = null;
+    var nextEl = null;
+    var submitEl = null;
+    if (container) {
+      var navBtns = container.querySelectorAll('button, [role="button"]');
+      for (var nb = 0; nb < navBtns.length; nb++) {
+        var b = navBtns[nb];
+        if (!isVisible(b) || b === disEl) continue;
+        if (b.closest && b.closest('[data-testid="ask-question-option"]')) continue;
+        var tid = (b.getAttribute('data-testid') || '').toLowerCase();
+        var aria = (b.getAttribute('aria-label') || '').toLowerCase();
+        var btxt = normText(b.innerText || b.textContent || '');
+        var isDis = !!(b.disabled || b.getAttribute('aria-disabled') === 'true');
+        if (!prevEl && !isDis && (tid.indexOf('prev') >= 0 || tid.indexOf('back') >= 0 || /\b(prev|previous|back)\b/.test(aria) || /^(‹|←|<|prev|previous|back)$/i.test(btxt))) {
+          prevEl = b;
+        } else if (!nextEl && !isDis && (tid.indexOf('next') >= 0 || tid.indexOf('forward') >= 0 || /\b(next|forward)\b/.test(aria) || /^(›|→|>|next)$/i.test(btxt))) {
+          nextEl = b;
+        } else if (!submitEl && !isDis && (tid.indexOf('submit') >= 0 || tid.indexOf('send') >= 0 || /^(send|submit)$/i.test(btxt))) {
+          submitEl = b;
+        }
+      }
+    }
+    var selectedIdx = -1;
+    for (var sj = 0; sj < optEls.length; sj++) {
+      var so = optEls[sj];
+      if (so.getAttribute('aria-selected') === 'true' || so.getAttribute('aria-checked') === 'true' || so.getAttribute('data-selected') === 'true') {
+        selectedIdx = sj;
+        break;
+      }
+    }
+    var canGoPrev = !!prevEl;
+    if (!canGoPrev && progress) {
+      var pm = progress.match(/(\d+)\s*\/\s*(\d+)/);
+      if (pm && parseInt(pm[1], 10) > 1) canGoPrev = true;
+    }
     return {
       el: container,
       isModal: false,
@@ -223,7 +272,13 @@
       writeInEl: writeEl || null,
       actions: [],
       actionEls: [],
-      dismissEl: disEl || null
+      dismissEl: disEl || null,
+      prevNavEl: prevEl,
+      nextNavEl: nextEl,
+      submitBtnEl: submitEl,
+      canGoPrev: canGoPrev,
+      canGoNext: !!nextEl,
+      selectedIndex: selectedIdx
     };
   }
 
@@ -290,6 +345,7 @@
       }
 
       var sig = found.kind + '|' + found.title + '|' + found.body.slice(0, 120) + '|' +
+        (found.canGoPrev ? '1' : '0') + '|' + (found.canGoNext ? '1' : '0') + '|' + (found.selectedIndex != null ? found.selectedIndex : -1) + '|' +
         found.actions.map(function (a) { return a.label; }).join(',') + '|' +
         found.options.map(function (o) { return o.label; }).join(',');
 
@@ -310,6 +366,9 @@
       optionEls = found.optionEls;
       writeInEl = found.writeInEl;
       dismissEl = found.dismissEl;
+      window.__agWebDialogPrevEl = found.prevNavEl || null;
+      window.__agWebDialogNextEl = found.nextNavEl || null;
+      window.__agWebDialogSubmitEl = found.submitBtnEl || null;
 
       if (activeIsModal && activeEl) {
         try { activeEl.setAttribute('data-ag-native-dialog-hidden', '1'); } catch (e) {}
@@ -323,10 +382,15 @@
         checkboxes: found.checkboxes,
         options: found.options,
         hasWriteIn: found.hasWriteIn,
+        canGoPrev: !!found.canGoPrev,
+        canGoNext: !!found.canGoNext,
+        selectedIndex: found.selectedIndex != null ? found.selectedIndex : -1,
         actions: found.actions
       };
-      if (window.AndroidBridge && typeof window.AndroidBridge.onWebDialog === 'function') {
-        window.AndroidBridge.onWebDialog(JSON.stringify(payload));
+      var dialogJson = JSON.stringify(payload);
+      if (!__agPortSend('webDialog', dialogJson) &&
+          window.AndroidBridge && typeof window.AndroidBridge.onWebDialog === 'function') {
+        window.AndroidBridge.onWebDialog(dialogJson);
       }
       return true;
     } catch (e) {
@@ -381,7 +445,12 @@
         if (setter && setter.set) setter.set.call(writeInEl, text);
         else writeInEl.value = text;
         writeInEl.dispatchEvent(new Event('input', { bubbles: true }));
-        writeInEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+        var subBtn = window.__agWebDialogSubmitEl;
+        if (subBtn && subBtn.isConnected && !subBtn.disabled) {
+          subBtn.click();
+        } else {
+          writeInEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+        }
         ok = true;
       } catch (e) {}
     } else {
@@ -392,7 +461,45 @@
       }
     }
     clearActiveIfAny(false);
-    setTimeout(function () { scanWebDialogs(false); }, 320);
+    setTimeout(function () { scanWebDialogs(true); }, 180);
+    setTimeout(function () { scanWebDialogs(false); }, 460);
+    return ok;
+  };
+
+  window.__agWebDialogNav = function (dialogId, direction) {
+    if (!activeId || (dialogId && dialogId !== activeId)) return false;
+    var ok = false;
+    try {
+      if (direction === 'next') {
+        var nBtn = window.__agWebDialogNextEl;
+        if (nBtn && nBtn.isConnected && !nBtn.disabled) {
+          nBtn.click();
+          ok = true;
+        }
+      } else {
+        var pBtn = window.__agWebDialogPrevEl;
+        if (pBtn && pBtn.isConnected && !pBtn.disabled) {
+          pBtn.click();
+          ok = true;
+        } else {
+          // Fallback: click the last answered/readonly entry or step tab to revisit previous question
+          var entries = document.querySelectorAll('[data-testid="ask-question-entry-readonly"], [data-testid="ask-question-step"]');
+          for (var ei = entries.length - 1; ei >= 0; ei--) {
+            var eNode = entries[ei];
+            if (!isVisible(eNode)) continue;
+            var clickTarget = eNode.querySelector('button, [role="button"]') || eNode;
+            clickTarget.click();
+            ok = true;
+            break;
+          }
+        }
+      }
+    } catch (e) {}
+    if (ok) {
+      clearActiveIfAny(false);
+      setTimeout(function () { scanWebDialogs(true); }, 140);
+      setTimeout(function () { scanWebDialogs(false); }, 380);
+    }
     return ok;
   };
 

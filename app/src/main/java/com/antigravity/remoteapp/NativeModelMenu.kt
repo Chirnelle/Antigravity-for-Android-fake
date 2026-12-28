@@ -61,6 +61,10 @@ object NativeModelMenu {
 
     private val activePopups = ArrayList<PopupWindow>()
     private var modelMenuPopup: PopupWindow? = null
+
+    var onAllDismissed: (() -> Unit)? = null
+
+    fun isShowing(): Boolean = synchronized(activePopups) { activePopups.isNotEmpty() }
     private var modelMenuColumn: LinearLayout? = null
     private var modelMenuScroll: ScrollView? = null
     private var modelMenuScrollbar: ModelMenuScrollbarView? = null
@@ -901,8 +905,12 @@ object NativeModelMenu {
         }
         synchronized(activePopups) { activePopups.add(popup) }
         popup.setOnDismissListener {
-            synchronized(activePopups) { activePopups.remove(popup) }
+            val empty = synchronized(activePopups) {
+                activePopups.remove(popup)
+                activePopups.isEmpty()
+            }
             if (modelMenuPopup === popup) modelMenuPopup = null
+            if (empty) onAllDismissed?.invoke()
         }
         if (!anchor.isAttachedToWindow || (anchor.width <= 0 && anchor.height <= 0)) {
             popup.showAtLocation(activity.window.decorView, Gravity.TOP or Gravity.START, margin, margin)

@@ -25,24 +25,38 @@ class ComposerGlowView(context: Context) : View(context) {
     var bottomGapPx: Float = ConvStyle.px(context, 24f)
     var cardTopPx: Float = ConvStyle.px(context, 4f)
 
+    private val topShadowPaints = listOf(
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = ConvStyle.px(context, 7f)
+            color = 0x185F6B7A
+            maskFilter = BlurMaskFilter(ConvStyle.px(context, 9f), BlurMaskFilter.Blur.NORMAL)
+        },
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = ConvStyle.px(context, 2.4f)
+            color = 0x225F6B7A
+            maskFilter = BlurMaskFilter(ConvStyle.px(context, 3.5f), BlurMaskFilter.Blur.NORMAL)
+        }
+    )
     private val glowPaints = listOf(
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = ConvStyle.px(context, 14f)
-            color = 0x2E3186FF.toInt()
-            maskFilter = BlurMaskFilter(ConvStyle.px(context, 16f), BlurMaskFilter.Blur.NORMAL)
+            strokeWidth = ConvStyle.px(context, 13f)
+            color = 0x283186FF.toInt()
+            maskFilter = BlurMaskFilter(ConvStyle.px(context, 15f), BlurMaskFilter.Blur.NORMAL)
         },
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = ConvStyle.px(context, 8f)
-            color = 0x663A8DFF.toInt()
-            maskFilter = BlurMaskFilter(ConvStyle.px(context, 12f), BlurMaskFilter.Blur.NORMAL)
+            strokeWidth = ConvStyle.px(context, 7.5f)
+            color = 0x583A8DFF.toInt()
+            maskFilter = BlurMaskFilter(ConvStyle.px(context, 11f), BlurMaskFilter.Blur.NORMAL)
         },
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = ConvStyle.px(context, 2.6f)
-            color = 0x805CA8FF.toInt()
-            maskFilter = BlurMaskFilter(ConvStyle.px(context, 4.5f), BlurMaskFilter.Blur.NORMAL)
+            strokeWidth = ConvStyle.px(context, 2.4f)
+            color = 0x725CA8FF.toInt()
+            maskFilter = BlurMaskFilter(ConvStyle.px(context, 4.2f), BlurMaskFilter.Blur.NORMAL)
         }
     )
     private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -68,20 +82,40 @@ class ComposerGlowView(context: Context) : View(context) {
         cardPath.reset()
         cardPath.addRoundRect(cardRect, radiusPx, radiusPx, Path.Direction.CW)
 
-        val count = canvas.saveLayer(0f, 0f, w, h, null)
-        for (paint in glowPaints) {
+        // 1) Top cool-neutral shadow: tapers smoothly downward into the side corners so it never
+        // terminates abruptly or muddies the lower blue glow.
+        val shadowCount = canvas.saveLayer(0f, 0f, w, h, null)
+        for (paint in topShadowPaints) {
             canvas.drawPath(cardPath, paint)
         }
-
-        val fadeTop = cardTopPx - ConvStyle.px(context, 2f)
-        val opaqueTop = cardTopPx + radiusPx * 0.65f
+        val shadowStart = cardTopPx - ConvStyle.px(context, 4f)
+        val shadowEnd = cardTopPx + radiusPx * 1.65f
         maskPaint.shader = LinearGradient(
-            0f, fadeTop, 0f, opaqueTop,
-            intArrayOf(0x00000000, 0x20000000, 0xFFFFFFFF.toInt()),
-            floatArrayOf(0f, 0.5f, 1f),
+            0f, shadowStart, 0f, shadowEnd,
+            intArrayOf(0xFFFFFFFF.toInt(), 0xCCFFFFFF.toInt(), 0x55FFFFFF, 0x14FFFFFF, 0x00000000),
+            floatArrayOf(0f, 0.28f, 0.58f, 0.82f, 1f),
             Shader.TileMode.CLAMP
         )
         canvas.drawRect(0f, 0f, w, h, maskPaint)
+        canvas.restoreToCount(shadowCount)
+
+        // 2) Bottom & side blue glow: tapers smoothly upward into the top corners (outer wider glow
+        // fades out earlier than inner tight glow, creating a narrowing taper into the shadow zone).
+        val count = canvas.saveLayer(0f, 0f, w, h, null)
+        for ((idx, paint) in glowPaints.withIndex()) {
+            val layer = canvas.saveLayer(0f, 0f, w, h, null)
+            canvas.drawPath(cardPath, paint)
+            val topStart = cardTopPx + radiusPx * (if (idx == 0) 0.42f else if (idx == 1) 0.24f else 0.08f)
+            val topFull = cardTopPx + radiusPx * (if (idx == 0) 1.75f else if (idx == 1) 1.45f else 1.10f)
+            maskPaint.shader = LinearGradient(
+                0f, topStart, 0f, topFull,
+                intArrayOf(0x00000000, 0x1AFFFFFF, 0x66FFFFFF, 0xCCFFFFFF.toInt(), 0xFFFFFFFF.toInt()),
+                floatArrayOf(0f, 0.25f, 0.55f, 0.82f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, w, h, maskPaint)
+            canvas.restoreToCount(layer)
+        }
 
         val sideFade = ConvStyle.px(context, 5f)
         maskPaint.shader = LinearGradient(

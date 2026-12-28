@@ -563,11 +563,23 @@ html[data-ag-tab="conversation"] [role="dialog"]:has([data-testid="location-this
   pointer-events: none !important;
 }
 
-/* REQ-077: Plugins tab renders the real official webpage; harmonize surface, cards, and controls with the app UI. */
+/* REQ-077: Plugins tab (Market mode) — hide stale non-market pages until confirmed, and strip everything above the search box. */
 html[data-ag-tab="plugins"],
 html[data-ag-tab="plugins"] body {
   background: #FFFFFF !important;
   color: #1F1F1F !important;
+}
+html[data-ag-tab="plugins"][data-ag-market-ready="0"] body > * {
+  visibility: hidden !important;
+}
+html[data-ag-tab="plugins"][data-ag-market-detail="1"] body > * {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+html[data-ag-tab="plugins"] [data-ag-market-hidden="1"],
+html[data-ag-tab="plugins"] [data-testid="plugins-section-header"],
+html[data-ag-tab="plugins"] [data-testid="customizations_tab_toggle_button"] {
+  display: none !important;
 }
 html[data-ag-tab="plugins"] main,
 html[data-ag-tab="plugins"] [role="main"],
@@ -696,12 +708,35 @@ html[data-ag-tab="conversation"] [data-testid="jetbox-service-announcement-banne
 /* v2.43.1: keep Plugins footers clear of navBar */
 html[data-ag-tab="plugins"] [data-testid="plugin-detail-footer"],
 html[data-ag-tab="plugins"] [data-testid="marketplace-footer"] {
-  padding-bottom: 84px !important;
+  padding-bottom: 140px !important;
+}
+/* Lengthen the Plugins page bottom so the last text scrolls clear of the native nav bar. */
+html[data-ag-tab="plugins"] main {
+  padding-bottom: 140px !important;
 }
 
 /* v2.43.1: hide seasonal overlay */
 [data-testid="holiday-frost-overlay"] {
   display: none !important;
+}
+
+/* Suppress official web model/location/project popover flash & gray backdrop while native menus act */
+html[data-ag-selecting-model="1"] [role="menu"],
+html[data-ag-selecting-model="1"] [role="listbox"],
+html[data-ag-selecting-model="1"] [role="dialog"],
+html[data-ag-selecting-model="1"] [data-radix-popper-content-wrapper],
+html[data-ag-selecting-model="1"] [data-radix-dialog-overlay],
+html[data-ag-selecting-model="1"] [data-floating-ui-portal],
+html[data-ag-selecting-model="1"] [data-testid*="model-menu"],
+html[data-ag-selecting-model="1"] [data-testid*="model-selector-"],
+html[data-ag-selecting-model="1"] [data-testid*="project-selector-"],
+html[data-ag-selecting-model="1"] [data-testid*="location-"],
+html[data-ag-selecting-model="1"] [data-testid*="selector-menu"],
+html[data-ag-selecting-model="1"] [data-state="open"][aria-hidden="true"],
+html[data-ag-selecting-model="1"] .fixed,
+html[data-ag-selecting-model="1"] [style*="position: fixed"] {
+  opacity: 0.001 !important;
+  pointer-events: none !important;
 }
 
 /* v2.43.1: web dialogs mirrored to Android ShellDialog stay mounted but invisible */

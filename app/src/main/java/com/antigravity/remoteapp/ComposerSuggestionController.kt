@@ -22,18 +22,49 @@ import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 
+/**
+ * Native popup for "/" and "@" in the composer.
+ *
+ * The list mirrors the official composer's "Mentions" menu: each token change asks the page
+ * (shell_ui.js composerMenuQuery) to type the same trigger into the hidden official editor and
+ * report what the official menu lists: commands, skills, rules, conversations, plugins. Results
+ * are cached per query so the popup paints at once. The static lists below are only a
+ * placeholder until the page answers, or when no page is loaded.
+ */
 internal class ComposerSuggestionController(private val context: Context, private val editor: EditText) {
-    private data class Item(val group: String, val label: String, val desc: String, val insert: String)
+    private data class Item(
+        val group: String,
+        val label: String,
+        val desc: String,
+        val insert: String,
+        /** A drill-down row of the official menu (Rules, Conversation): picking it opens its list. */
+        val category: Boolean = false,
+        /** The category this item was listed under ("" for top-level items). */
+        val parent: String = "",
+        /** The text typed after the trigger when the official menu listed this item. */
+        val query: String = ""
+    )
     var onPick: ((String) -> Unit)? = null
+    /** Asks the page for the official list: (requestId, trigger, category, query). */
+    var onLiveQuery: ((String, String, String, String) -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
     private var popup: PopupWindow? = null
     private var tokenStart = -1
     private var tokenChar = ""
     private var tokenQuery = ""
+    private var tokenCategory = ""
     private var commands: List<Item>? = null
     private var mentions: List<Item>? = null
-    private var lastFetchAt = 0L
-    private var current: List<Item> = emptyList()
+    private val liveCache = object : LinkedHashMap<String, List<Item>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Item>>?): Boolean = size > 48
+    }
+    /** Lower-case typed prefix ("rules" in "@rules:") -> official category label. */
+    private val knownCategories = LinkedHashMap<String, String>().apply {
+        put("rules", "Rules")
+        put("conversation", "Conversation")
+    }
+    private var liveSeq = 0
+    private val liveRunnable = Runnable { fireLiveQuery() }
     private val fallbackCommands = listOf(
         Item("", "btw", "Ask a quick question without interrupting the main conversation.", "/btw "),
         Item("", "goal", "Run until the specified goal is completely finished.", "/goal "),
@@ -45,9 +76,8 @@ internal class ComposerSuggestionController(private val context: Context, privat
         Item("", "teamwork", "Invoke a team of agents to autonomously tackle large projects.", "/teamwork ")
     )
     private val fallbackMentions = listOf(
-        Item("Browse", "Rules", "Browse rules", "@[rules] "),
-        Item("Browse", "Conversation", "Search conversations", "@[conversation] "),
-        Item("Browse", "Google Drive", "", "@[google-drive] ")
+        Item("Browse", "Rules", "Browse rules", "", category = true),
+        Item("Browse", "Conversation", "Search conversations", "", category = true)
     )
     private val watcher = object : TextWatcher {
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -55,21 +85,78 @@ internal class ComposerSuggestionController(private val context: Context, privat
         override fun afterTextChanged(s: Editable?) {
             if (s == null) return
             val sel = editor.selectionStart.coerceIn(0, s.length)
-            if (inToken(s, sel)) { tokenStart = -1; dismiss(); return }
+            if (inToken(s, sel)) { reset(); return }
             val text = s.toString()
             var st = sel
             while (st > 0 && !text[st - 1].isWhitespace()) st--
             val tok = text.substring(st, sel)
-            val ok = tok.length in 1..48 && (tok.startsWith("/") || tok.startsWith("@")) && (st == 0 || text[st - 1].isWhitespace())
-            if (!ok) { tokenStart = -1; dismiss(); return }
+            val ok = tok.length in 1..64 && (tok.startsWith("/") || tok.startsWith("@")) && (st == 0 || text[st - 1].isWhitespace())
+            if (!ok) { reset(); return }
             tokenStart = st
             tokenChar = tok.substring(0, 1)
-            tokenQuery = tok.substring(1)
+            val body = tok.substring(1)
+            val cat = if (tokenChar == "@") CATEGORY_TOKEN.matchEntire(body) else null
+            if (cat != null) {
+                val typed = cat.groupValues[1]
+                tokenCategory = knownCategories[typed.lowercase()] ?: typed
+                tokenQuery = cat.groupValues[2]
+            } else {
+                tokenCategory = ""
+                tokenQuery = body
+            }
             ensureLoaded()
             main.post { showFiltered() }
+            main.removeCallbacks(liveRunnable)
+            main.postDelayed(liveRunnable, 160L)
         }
     }
     fun attach() { editor.addTextChangedListener(watcher) }
+
+    private fun currentKey(): String = "$tokenChar|${tokenCategory.lowercase()}|$tokenQuery"
+
+    private fun reset() {
+        tokenStart = -1
+        tokenCategory = ""
+        main.removeCallbacks(liveRunnable)
+        dismiss()
+    }
+
+    private fun fireLiveQuery() {
+        if (tokenStart < 0) return
+        val cb = onLiveQuery ?: return
+        cb("cq${++liveSeq}", tokenChar, tokenCategory, tokenQuery)
+    }
+
+    /** Result of a live query: the items the official menu showed for (trigger, category, query). */
+    fun onLiveResult(json: String) {
+        val o = try { org.json.JSONObject(json) } catch (_: Exception) { return }
+        if (!o.optBoolean("ok", false)) return
+        val trigger = o.optString("trigger")
+        if (trigger != "/" && trigger != "@") return
+        val category = o.optString("category").trim()
+        val query = o.optString("query")
+        val arr = o.optJSONArray("items") ?: return
+        val list = ArrayList<Item>()
+        for (i in 0 until arr.length()) {
+            val row = arr.optJSONObject(i) ?: continue
+            val label = row.optString("label").trim()
+            if (label.isEmpty()) continue
+            val isCat = row.optBoolean("category", false)
+            if (isCat) knownCategories[typedCategory(label)] = label
+            val insert = when {
+                isCat -> ""
+                trigger == "/" -> "/$label "
+                else -> "@$label "
+            }
+            list.add(Item(row.optString("section").trim(), label, row.optString("description").trim(), insert, isCat, category, query))
+        }
+        val key = "$trigger|${category.lowercase()}|$query"
+        liveCache[key] = list
+        if (tokenStart >= 0 && key == currentKey()) showFiltered()
+    }
+
+    private fun typedCategory(label: String): String = label.lowercase().replace(WHITESPACE, "")
+
     private fun ensureLoaded() {
         if (tokenChar == "/" && commands == null) {
             commands = fallbackCommands
@@ -96,15 +183,17 @@ internal class ComposerSuggestionController(private val context: Context, privat
     private fun parseMentions(json: String?) {
         try {
             val arr = org.json.JSONObject(json ?: return).optJSONArray("mentions") ?: return
-            val out = ArrayList<Item>()
+            val out = ArrayList<Item>(fallbackMentions)
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val rawIns = o.optString("insert")
                 if (rawIns.isBlank()) continue
+                val label = o.optString("label").ifBlank { o.optString("id") }
+                if (out.any { it.label.equals(label, true) }) continue
                 val ins = if (rawIns.endsWith(" ")) rawIns else "$rawIns "
-                out.add(Item(o.optString("group", "Browse"), o.optString("label").ifBlank { o.optString("id") }, o.optString("description"), ins))
+                out.add(Item(o.optString("group", "Browse"), label, o.optString("description"), ins))
             }
-            if (out.isNotEmpty()) mentions = out
+            mentions = out
         } catch (_: Exception) {}
     }
     private fun inToken(ed: Editable, pos: Int): Boolean =
@@ -113,12 +202,19 @@ internal class ComposerSuggestionController(private val context: Context, privat
     private fun showFiltered() {
         if (tokenStart < 0) return
         val ed = editor.text ?: return
-        if (inToken(ed, editor.selectionStart.coerceIn(0, ed.length))) { tokenStart = -1; dismiss(); return }
-        val source = (if (tokenChar == "/") commands else mentions) ?: return
-        val q = tokenQuery.trim().lowercase()
-        val filtered = source.filter { q.isEmpty() || it.label.lowercase().contains(q) || it.desc.lowercase().contains(q) }.take(14)
+        if (inToken(ed, editor.selectionStart.coerceIn(0, ed.length))) { reset(); return }
+        // The official answer for exactly this query wins (already filtered by the page). Until it
+        // arrives, filter the official unfiltered list for this trigger/category, else the fallback.
+        val live = liveCache[currentKey()]
+        val filtered: List<Item> = if (live != null) {
+            live.take(40)
+        } else {
+            val base: List<Item> = liveCache["$tokenChar|${tokenCategory.lowercase()}|"]
+                ?: if (tokenCategory.isNotEmpty()) emptyList() else ((if (tokenChar == "/") commands else mentions) ?: emptyList())
+            val q = tokenQuery.trim().lowercase()
+            base.filter { q.isEmpty() || it.label.lowercase().contains(q) || it.desc.lowercase().contains(q) }.take(40)
+        }
         if (filtered.isEmpty()) { dismiss(); return }
-        current = filtered
         val dark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val fg = if (dark) 0xFFE8EAED.toInt() else 0xFF202124.toInt()
         val muted = if (dark) 0xFF9AA0A6.toInt() else 0xFF5F6368.toInt()
@@ -141,9 +237,15 @@ internal class ComposerSuggestionController(private val context: Context, privat
             orientation = LinearLayout.VERTICAL
             setPadding(dp(4), dp(8), dp(4), dp(8))
         }
+        if (tokenCategory.isNotEmpty()) {
+            list.addView(TextView(context).apply {
+                text = tokenCategory; textSize = 12f; setTextColor(muted)
+                setPadding(dp(14), dp(8), dp(14), dp(4)); typeface = ShellFonts.medium(context)
+            })
+        }
         var lastGroup = ""
         for (item in filtered) {
-            if (item.group.isNotEmpty() && item.group != lastGroup) {
+            if (tokenCategory.isEmpty() && item.group.isNotEmpty() && item.group != lastGroup) {
                 lastGroup = item.group
                 list.addView(TextView(context).apply {
                     text = item.group; textSize = 12f; setTextColor(muted)
@@ -157,11 +259,16 @@ internal class ComposerSuggestionController(private val context: Context, privat
                 setPadding(dp(14), dp(8), dp(14), dp(8))
                 isClickable = true
                 background = rowBackground(dark)
-                setOnClickListener { applyPick(item.insert) }
+                setOnClickListener { applyPick(item) }
             }
             row.addView(TextView(context).apply {
-                text = if (tokenChar == "/") "/" + item.label else item.label
+                text = when {
+                    tokenChar == "/" -> "/" + item.label
+                    item.category -> item.label + "  ›"
+                    else -> item.label
+                }
                 textSize = 14f; setTextColor(fg); typeface = ShellFonts.medium(context)
+                maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
             })
             if (item.desc.isNotBlank()) row.addView(TextView(context).apply {
                 text = item.desc; textSize = 12f; setTextColor(muted)
@@ -173,7 +280,7 @@ internal class ComposerSuggestionController(private val context: Context, privat
         val w = (editor.width.takeIf { it > 0 } ?: (context.resources.displayMetrics.widthPixels - dp(48))).coerceAtLeast(dp(260))
         val loc = IntArray(2)
         editor.getLocationOnScreen(loc)
-        val maxH = dp(240).coerceAtMost((loc[1] - dp(12)).coerceAtLeast(dp(120)))
+        val maxH = dp(280).coerceAtMost((loc[1] - dp(12)).coerceAtLeast(dp(120)))
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.AT_MOST), View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST))
         val h = root.measuredHeight.coerceIn(dp(64), maxH)
@@ -197,25 +304,35 @@ internal class ComposerSuggestionController(private val context: Context, privat
             context.getDrawable(tv.resourceId) ?: ColorDrawable(Color.TRANSPARENT)
         } else ColorDrawable(Color.TRANSPARENT)
     }
-    private fun applyPick(ins: String) {
+    private fun applyPick(item: Item) {
         val ed = editor.text ?: return
         val sel = editor.selectionStart.coerceIn(0, ed.length)
         val st = tokenStart.coerceAtLeast(0)
-        val item = current.firstOrNull { it.insert == ins }
-        val kind = if (tokenChar == "/") "command" else "mention"
-        val value = ins.trimEnd()
-        val label = if (kind == "command") "/" + (item?.label ?: value.trimStart('/')) else "@" + (item?.label ?: value.trimStart('@'))
-        if (st <= sel) {
-            ed.replace(st, sel, ins)
-            val spanEnd = (st + value.length).coerceAtMost(ed.length)
-            if (spanEnd > st) {
-                ed.getSpans(st, spanEnd, ComposerTokenSpan::class.java).forEach { ed.removeSpan(it) }
-                ed.setSpan(ComposerTokenSpan(kind, value, label), st, spanEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
+        if (st > sel) return
+        if (item.category) {
+            // Same as the official menu: the row becomes "@rules:" and its own list opens
+            // (afterTextChanged re-parses the token and asks the page for that list).
+            val typed = typedCategory(item.label)
+            knownCategories[typed] = item.label
+            val prefix = "@$typed:"
+            ed.replace(st, sel, prefix)
+            editor.setSelection((st + prefix.length).coerceAtMost(ed.length))
+            return
         }
-        editor.setSelection((st + ins.length).coerceAtMost(ed.length))
-        tokenStart = -1
-        dismiss()
+        val kind = if (tokenChar == "/") "command" else "mention"
+        val value = item.insert.trimEnd()
+        val label = if (kind == "command") "/" + item.label else "@" + item.label
+        ed.replace(st, sel, item.insert)
+        val spanEnd = (st + value.length).coerceAtMost(ed.length)
+        if (spanEnd > st) {
+            ed.getSpans(st, spanEnd, ComposerTokenSpan::class.java).forEach { ed.removeSpan(it) }
+            ed.setSpan(
+                ComposerTokenSpan(kind, value, label, item.parent, item.query),
+                st, spanEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        editor.setSelection((st + item.insert.length).coerceAtMost(ed.length))
+        reset()
         onPick?.invoke(label)
     }
     fun isShowing(): Boolean = popup?.isShowing == true
@@ -224,4 +341,9 @@ internal class ComposerSuggestionController(private val context: Context, privat
         popup = null
     }
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+
+    private companion object {
+        val CATEGORY_TOKEN = Regex("^([A-Za-z][A-Za-z0-9_-]{0,30}):(.*)$")
+        val WHITESPACE = Regex("\\s+")
+    }
 }

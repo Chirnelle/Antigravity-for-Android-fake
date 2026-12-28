@@ -495,8 +495,14 @@ var BODY_MATRIX = [
 
     isHoldingHead = true;
     pointerDownTime = now;
-    isActivelySliding = false;
-    slideAccum = 0;
+    var continuingLinger = petLingerUntil > 0 && (state === 'petting' || state === 'sleep_petting');
+    petLingerUntil = 0;
+    isActivelySliding = continuingLinger;
+    slideAccum = continuingLinger ? 10 : 0;
+    if (continuingLinger) {
+      lastSlideTime = now;
+      syncNativePetting(true);
+    }
     lastPointerX = pt.x;
     lastPointerY = pt.y;
     reportNativeX(e.clientX, true);
@@ -521,9 +527,16 @@ var BODY_MATRIX = [
     var pt = toSvgPoint(e.clientX, e.clientY);
     if (!isTouchingCat(pt)) {
       isActivelySliding = false;
-      if (state === 'petting') state = 'pressed';
-      if (state === 'sleep_petting') state = 'sleep_awake';
-      syncNativePetting(false);
+      if (state === 'petting' || state === 'sleep_petting') {
+        if (petLingerUntil === 0) {
+          var tNow = performance.now();
+          var lingerMs = (petStartedAt > 0 && tNow - petStartedAt <= PET_LONG_THRESHOLD_MS)
+            ? PET_LINGER_SHORT_MS : PET_LINGER_MS;
+          petLingerUntil = tNow + lingerMs;
+        }
+      } else {
+        syncNativePetting(false);
+      }
       return;
     }
 
@@ -541,14 +554,17 @@ var BODY_MATRIX = [
       if (slideAccum > 8) {
         isActivelySliding = true;
         lastSlideTime = now;
+        petLingerUntil = 0;
 
         if (state === 'pressed') {
           state = 'petting';
+          if (petStartedAt === 0) petStartedAt = now;
           nextPurrTime = now;
           nextHeartTime = now + 700;
         } else if (state === 'sleep_awake') {
           // 趴着的时候开始滑动：头保持原位，进入闭眼享受状态
           state = 'sleep_petting';
+          if (petStartedAt === 0) petStartedAt = now;
           nextPurrTime = now;
           nextHeartTime = now + 700;
         }
@@ -560,8 +576,13 @@ var BODY_MATRIX = [
     }
   });
 
+  var PET_LINGER_MS = 1200;
+  var PET_LINGER_SHORT_MS = 300;
+  var PET_LONG_THRESHOLD_MS = 2000;
+  var petLingerUntil = 0;
+  var petStartedAt = 0;
+
   function releasePointer() {
-    syncNativePetting(false);
     if (!isHoldingHead) return;
     var now = performance.now();
 
@@ -575,10 +596,17 @@ var BODY_MATRIX = [
     isActivelySliding = false;
     lastInteractTime = now;
 
-    if (state === 'pressed' || state === 'petting') {
-      state = 'normal';
-    } else if (state === 'sleep_petting') {
-      state = 'sleep_awake';
+    if (state === 'petting' || state === 'sleep_petting') {
+      var lingerMs = (petStartedAt > 0 && now - petStartedAt <= PET_LONG_THRESHOLD_MS)
+        ? PET_LINGER_SHORT_MS : PET_LINGER_MS;
+      petLingerUntil = now + lingerMs;
+    } else {
+      petLingerUntil = 0;
+      petStartedAt = 0;
+      syncNativePetting(false);
+      if (state === 'pressed') {
+        state = 'normal';
+      }
     }
   }
 
@@ -614,6 +642,10 @@ var BODY_MATRIX = [
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
+      petLingerUntil = 0;
+      petStartedAt = 0;
+      if (state === 'petting') state = 'normal';
+      else if (state === 'sleep_petting') state = 'sleep_awake';
       syncNativePetting(false);
     } else {
       forceSnapOnResume = true;
@@ -627,8 +659,16 @@ var BODY_MATRIX = [
     var resumedAfterPause = forceSnapOnResume || (lastRenderNow >= 0 && now - lastRenderNow > 800);
     forceSnapOnResume = false;
     lastRenderNow = now;
-    // 手指停住超过 260ms 停止晃动和震动
-    if (isActivelySliding && now - lastSlideTime > 260) {
+    // 手指离开猫后的抚摸余韵延迟到期（<=2s 为 0.3s，>2s 为 1.2s）
+    if (petLingerUntil > 0 && now >= petLingerUntil) {
+      petLingerUntil = 0;
+      petStartedAt = 0;
+      if (state === 'petting') state = isHoldingHead ? 'pressed' : 'normal';
+      else if (state === 'sleep_petting') state = 'sleep_awake';
+      syncNativePetting(false);
+    }
+    // 手指停住超过 260ms 停止晃动和震动（不在余韵期内）
+    if (isActivelySliding && petLingerUntil === 0 && now - lastSlideTime > 260) {
       isActivelySliding = false;
       if (state === 'petting') state = 'pressed';
       if (state === 'sleep_petting') state = 'sleep_awake';

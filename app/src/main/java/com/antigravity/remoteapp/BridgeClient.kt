@@ -167,7 +167,8 @@ object BridgeClient {
         }
 
         val model = modelName.trim()
-        val cacheKey = "$base\n$id\n$model"
+        val acct = AccountRegistry.activeAccountId(app)
+        val cacheKey = "$acct\n$base\n$id\n$model"
         val cached = synchronized(cacheLock) {
             val entry = contextCache[cacheKey]
             if (entry != null && SystemClock.elapsedRealtime() - entry.at < CONTEXT_CACHE_TTL_MS) entry.json else null
@@ -290,6 +291,117 @@ object BridgeClient {
 
     fun requestStopSubagent(context: Context, id: String, onResult: (String?) -> Unit) {
         postAsync(context, "POST", "/subagents/stop", body = JSONObject().put("id", id), onResult = onResult)
+    }
+
+    fun requestAutomations(context: Context, onResult: (String?) -> Unit) {
+        postAsync(context, "GET", "/automations", onResult = onResult)
+    }
+
+    fun createAutomation(context: Context, body: JSONObject, onResult: (String?) -> Unit) {
+        postAsync(context, "POST", "/automations/create", body = body, onResult = onResult)
+    }
+
+    fun updateAutomation(context: Context, body: JSONObject, onResult: (String?) -> Unit) {
+        postAsync(context, "POST", "/automations/update", body = body, onResult = onResult)
+    }
+
+    fun toggleAutomation(context: Context, id: String, enabled: Boolean, onResult: (String?) -> Unit) {
+        postAsync(
+            context,
+            "POST",
+            "/automations/toggle",
+            body = JSONObject().put("id", id).put("enabled", enabled),
+            onResult = onResult
+        )
+    }
+
+    fun runAutomationNow(context: Context, id: String, onResult: (String?) -> Unit) {
+        postAsync(context, "POST", "/automations/run", body = JSONObject().put("id", id), onResult = onResult)
+    }
+
+    fun requestAutomationLogs(context: Context, id: String, onResult: (String?) -> Unit) {
+        postAsync(context, "GET", "/automations/logs", mapOf("id" to id), onResult = onResult)
+    }
+
+    fun deleteAutomation(context: Context, id: String, onResult: (String?) -> Unit) {
+        postAsync(context, "POST", "/automations/delete", body = JSONObject().put("id", id), onResult = onResult)
+    }
+
+    fun requestPluginsInventory(context: Context, force: Boolean = false, onResult: (String?) -> Unit) {
+        val q = if (force) mapOf("force" to "1") else emptyMap()
+        postAsync(context, "GET", "/plugins/inventory", q, onResult = onResult)
+    }
+
+    fun requestPluginFile(context: Context, relPath: String, onResult: (String?) -> Unit) {
+        postAsync(context, "GET", "/plugins/item", mapOf("relPath" to relPath), onResult = onResult)
+    }
+
+    fun savePluginFile(context: Context, relPath: String, content: String, onResult: (String?) -> Unit) {
+        postAsync(
+            context,
+            "POST",
+            "/plugins/save-file",
+            body = JSONObject().put("relPath", relPath).put("content", content),
+            onResult = onResult
+        )
+    }
+
+    fun createPluginItem(
+        context: Context,
+        kind: String,
+        name: String,
+        description: String,
+        content: String,
+        onResult: (String?) -> Unit
+    ) {
+        postAsync(
+            context,
+            "POST",
+            "/plugins/create",
+            body = JSONObject()
+                .put("kind", kind)
+                .put("name", name)
+                .put("description", description)
+                .put("content", content),
+            onResult = onResult
+        )
+    }
+
+    fun togglePlugin(context: Context, id: String, enabled: Boolean, onResult: (String?) -> Unit) {
+        postAsync(
+            context,
+            "POST",
+            "/plugins/toggle",
+            body = JSONObject().put("id", id).put("enabled", enabled),
+            onResult = onResult
+        )
+    }
+
+    fun deletePluginItem(context: Context, kind: String, id: String, relPath: String, onResult: (String?) -> Unit) {
+        postAsync(
+            context,
+            "POST",
+            "/plugins/delete",
+            body = JSONObject().put("kind", kind).put("id", id).put("relPath", relPath),
+            onResult = onResult
+        )
+    }
+
+    fun activeBridgeBaseUrl(context: Context): String {
+        return AppPrefs.bridgeUrl(context)
+            .ifBlank { AppPrefs.bridgeTunnelUrl(context) }
+            .ifBlank { AppPrefs.bridgeLanUrl(context) }
+            .trim()
+            .trimEnd('/')
+    }
+
+    fun buildAuthenticatedUrl(context: Context, path: String, query: Map<String, String> = emptyMap()): String? {
+        val base = activeBridgeBaseUrl(context)
+        val token = AppPrefs.bridgeToken(context).trim()
+        if (base.isEmpty() || token.isEmpty()) return null
+        val merged = LinkedHashMap<String, String>(query)
+        merged["token"] = token
+        return buildUrl(base, path, merged)
     }
 
     fun requestSessionInsights(context: Context, conversationId: String?, onResult: (String?) -> Unit) {
@@ -646,14 +758,54 @@ object BridgeClient {
         val app = context.applicationContext
         val base = normalizeBaseUrl(AppPrefs.bridgeUrl(app), AppPrefs.isAllowPrivateHttp(app))
         val token = requireToken(app)
-        return try {
-            requestJson(base, token, method, path, query, body, readTimeoutMs)
-        } catch (e: BridgeException) {
-            throw e
-        } catch (e: IOException) {
-            throw BridgeException("offline", e.message ?: "offline")
-        } catch (e: Exception) {
-            throw BridgeException("offline", e.javaClass.simpleName)
+        // Read-only GETs are retried once: after a Wi-Fi/cellular switch the first request
+        // often reuses a dead pooled socket and fails instantly.
+        val attempts = if (method.equals("GET", ignoreCase = true)) 2 else 1
+        var last: BridgeException? = null
+        for (i in 0 until attempts) {
+            try {
+                val result = requestJson(base, token, method, path, query, body, readTimeoutMs)
+                consecutiveOffline.set(0)
+                return result
+            } catch (e: BridgeException) {
+                consecutiveOffline.set(0)
+                throw e
+            } catch (e: IOException) {
+                last = BridgeException("offline", e.message ?: "offline")
+            } catch (e: Exception) {
+                last = BridgeException("offline", e.javaClass.simpleName)
+            }
+            if (i + 1 < attempts) {
+                try { Thread.sleep(300L + kotlin.random.Random.nextLong(0L, 300L)) } catch (_: InterruptedException) { break }
+            }
+        }
+        onOfflineFailure(app)
+        throw last ?: BridgeException("offline", "offline")
+    }
+
+    private val consecutiveOffline = java.util.concurrent.atomic.AtomicInteger(0)
+    private val rediscoverBackoff = Backoff(baseMs = 60_000L, capMs = 30 * 60_000L)
+    @Volatile private var nextRediscoverAt = 0L
+
+    /**
+     * The stored PC address can go stale (tunnel URL rotated, LAN IP changed). After 3
+     * consecutive offline failures, re-run discovery (health check first, then LAN probe),
+     * rate-limited with backoff so a powered-off PC is not probed constantly.
+     */
+    private fun onOfflineFailure(app: Context) {
+        if (consecutiveOffline.incrementAndGet() < 3) return
+        if (!ConnectionSupervisor.isOnline) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        synchronized(rediscoverBackoff) {
+            if (now < nextRediscoverAt) return
+            nextRediscoverAt = now + rediscoverBackoff.nextDelayMs()
+        }
+        Log.i("AG_CONN", "bridge offline x${consecutiveOffline.get()} -> rediscover")
+        BridgeAutoDiscovery.discoverAndPairIfNeeded(app) { r ->
+            if (r.connected) {
+                consecutiveOffline.set(0)
+                synchronized(rediscoverBackoff) { rediscoverBackoff.reset(); nextRediscoverAt = 0L }
+            }
         }
     }
 

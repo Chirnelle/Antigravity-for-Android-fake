@@ -33,8 +33,35 @@ TUNNEL_STATUS_FILE = SCRIPT_DIR / "bridge-tunnel-status.json"
 PUBLIC_URL_FILE = SCRIPT_DIR / "bridge-public-url.txt"
 CF_TOKEN_FILE = SCRIPT_DIR / "cloudflared-token.txt"
 PID_FILE = SCRIPT_DIR / "bridge-autostart.pid"
-POLL_SECONDS = 6.0
+POLL_SECONDS = 2.5
 BRIDGE_PORT = 8765
+
+
+def _scripts_mtime() -> float:
+    mt = 0.0
+    for name in ("bridge_server.py", "automations_store.py"):
+        p = SCRIPT_DIR / name
+        try:
+            if p.is_file():
+                mt = max(mt, p.stat().st_mtime)
+        except Exception:
+            pass
+    return mt
+
+
+def _bridge_http_healthy(port: int, token: str) -> bool:
+    import urllib.request
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/health",
+        headers={"X-Bridge-Token": token},
+        method="GET",
+    )
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=2.0) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
 TRY_CF_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 
 
@@ -321,6 +348,9 @@ def main() -> int:
     bridge_proc: subprocess.Popen | None = None
     tunnel_proc: subprocess.Popen | None = None
     last_instance = ""
+    bridge_started_mtime = 0.0
+    health_fail_streak = 0
+    bridge_started_at = 0.0
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     cloudflared_bin = "" if args.no_tunnel else _find_cloudflared()
 
@@ -332,6 +362,22 @@ def main() -> int:
             tunnel_alive = tunnel_proc is not None and tunnel_proc.poll() is None
 
             if ag_alive:
+                cur_mtime = _scripts_mtime()
+                if bridge_alive and cur_mtime > bridge_started_mtime + 0.5:
+                    _terminate_proc(bridge_proc)
+                    bridge_proc = None
+                    bridge_alive = False
+                    health_fail_streak = 0
+                elif bridge_alive and time.time() - bridge_started_at > 6.0:
+                    if _bridge_http_healthy(args.port, ensure_token()):
+                        health_fail_streak = 0
+                    else:
+                        health_fail_streak += 1
+                        if health_fail_streak >= 3:
+                            _terminate_proc(bridge_proc)
+                            bridge_proc = None
+                            bridge_alive = False
+                            health_fail_streak = 0
                 if inst and inst != last_instance:
                     if cloudflared_bin and not _read_named_tunnel_token() and tunnel_alive:
                         _terminate_proc(tunnel_proc)
@@ -344,6 +390,9 @@ def main() -> int:
                     last_instance = inst
                 if not bridge_alive:
                     token = ensure_token()
+                    bridge_started_mtime = _scripts_mtime()
+                    bridge_started_at = time.time()
+                    health_fail_streak = 0
                     bridge_proc = subprocess.Popen(
                         [
                             _find_python_console(),
