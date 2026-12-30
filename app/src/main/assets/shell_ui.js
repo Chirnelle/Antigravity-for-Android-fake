@@ -1413,6 +1413,60 @@
       return false;
     }
 
+    function parseApproxUpdatedAt(timeText, running) {
+      if (running) return Date.now();
+      if (!timeText) return 0;
+      var tt = String(timeText).trim().toLowerCase();
+      var nowMs = Date.now();
+      if (tt === 'now' || tt === 'just now' || tt === '刚刚') return nowMs;
+      var tm = tt.match(/^(\d+)\s*(s|sec|m|min|h|hr|d|w|mo|y)/);
+      if (!tm) return 0;
+      var n = parseInt(tm[1], 10) || 0;
+      var u = tm[2];
+      var mult = u === 's' || u === 'sec' ? 1000
+        : u === 'm' || u === 'min' ? 60000
+        : u === 'h' || u === 'hr' ? 3600000
+        : u === 'd' ? 86400000
+        : u === 'w' ? 604800000
+        : u === 'mo' ? 2592000000
+        : 31536000000;
+      return Math.max(1, nowMs - n * mult);
+    }
+
+    function detectRowPinned(row) {
+      try {
+        if (!row) return false;
+        if (row.getAttribute('data-pinned') === 'true') return true;
+        if (row.closest && row.closest('[data-pinned="true"], [data-section="pinned"], [aria-label="Pinned"]')) return true;
+        // Walk up a few ancestors and check preceding sibling section headers ("Pinned" vs "Running"/"Idle").
+        var cur = row;
+        for (var depth = 0; depth < 6 && cur; depth++) {
+          var sib = cur.previousElementSibling;
+          var steps = 0;
+          while (sib && steps < 40) {
+            steps++;
+            var txt = normText(sib.textContent || '');
+            if (txt && txt.length <= 28) {
+              if (/^pinned(?:\s+conversations)?$/i.test(txt)) return true;
+              if (/^(?:idle|running|active|recent|all\s+conversations|today|yesterday|previous|older)$/i.test(txt)) return false;
+            }
+            // Check nested header inside a group wrapper
+            if (sib.querySelector) {
+              var hdr = sib.querySelector('h1,h2,h3,h4,[role="heading"],[data-testid*="section"],[data-testid*="header"]');
+              var htxt = hdr ? normText(hdr.textContent || '') : '';
+              if (htxt && htxt.length <= 28) {
+                if (/^pinned(?:\s+conversations)?$/i.test(htxt)) return true;
+                if (/^(?:idle|running|active|recent|all\s+conversations)$/i.test(htxt)) return false;
+              }
+            }
+            sib = sib.previousElementSibling;
+          }
+          cur = cur.parentElement;
+        }
+      } catch (e) {}
+      return false;
+    }
+
     function collectVisibleConversations() {
       var rows = document.querySelectorAll('[data-testid="conversation-row-sidebar"]');
       var items = [];
@@ -1430,37 +1484,14 @@
         seen[id] = 1;
         var parsed = parseRowText(row);
         if (!parsed.title || JUNK_TITLE_RE.test(parsed.title)) continue;
-        var pinned = row.getAttribute('data-pinned') === 'true';
+        var pinned = detectRowPinned(row);
         var unread = detectRowUnread(row);
         var running = detectRowRunning(row);
         var url = '';
         if (href) {
           try { url = new URL(href, location.href).href; } catch (e) { url = href; }
         }
-        var approxUpdatedAt = 0;
-        if (running) {
-          approxUpdatedAt = Date.now();
-        } else if (parsed.timeText) {
-          var tt = parsed.timeText.trim().toLowerCase();
-          var nowMs = Date.now();
-          if (tt === 'now' || tt === 'just now' || tt === '刚刚') {
-            approxUpdatedAt = nowMs;
-          } else {
-            var tm = tt.match(/^(\d+)\s*(s|sec|m|min|h|hr|d|w|mo|y)/);
-            if (tm) {
-              var n = parseInt(tm[1], 10) || 0;
-              var u = tm[2];
-              var mult = u === 's' || u === 'sec' ? 1000
-                : u === 'm' || u === 'min' ? 60000
-                : u === 'h' || u === 'hr' ? 3600000
-                : u === 'd' ? 86400000
-                : u === 'w' ? 604800000
-                : u === 'mo' ? 2592000000
-                : 31536000000;
-              approxUpdatedAt = Math.max(1, nowMs - n * mult);
-            }
-          }
-        }
+        var approxUpdatedAt = parseApproxUpdatedAt(parsed.timeText, running);
         items.push({
           id: id,
           title: parsed.title,
@@ -1487,7 +1518,11 @@
           if (!lp.title || JUNK_TITLE_RE.test(lp.title)) continue;
           var lurl = '';
           try { lurl = new URL(lh, location.href).href; } catch (e) { lurl = lh; }
-          items.push({ id: lid, title: lp.title, preview: lp.preview, url: lurl, pinned: false, updatedAt: 0, timeText: lp.timeText });
+          var lPinned = detectRowPinned(el);
+          var lRunning = detectRowRunning(el);
+          var lUnread = detectRowUnread(el);
+          var lUpdatedAt = parseApproxUpdatedAt(lp.timeText, lRunning);
+          items.push({ id: lid, title: lp.title, preview: lp.preview, url: lurl, pinned: lPinned, unread: lUnread, running: lRunning, updatedAt: lUpdatedAt, timeText: lp.timeText });
         }
       }
       var livePinnedIds = {};

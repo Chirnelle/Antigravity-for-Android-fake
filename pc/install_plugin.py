@@ -134,7 +134,25 @@ def copy_install(source: Path, target: Path, files: list[Path]) -> None:
         raise RuntimeError(f"post-copy verification failed for {target / 'plugin.json'}")
 
 
+def symlink_install(source: Path, target: Path, files: list[Path]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(str(source), str(target), target_is_directory=True)
+        name = read_plugin_name(target)
+        if name != PLUGIN_NAME:
+            raise RuntimeError(f"symlink verification failed for {target}")
+        print("symlink created")
+        return
+    except OSError as exc:
+        print(f"symlink failed ({exc}); falling back to copy")
+        copy_install(source, target, files)
+        print("fallback copy complete")
+
+
 def junction_install(source: Path, target: Path, files: list[Path]) -> None:
+    if os.name != "nt":
+        symlink_install(source, target, files)
+        return
     target.parent.mkdir(parents=True, exist_ok=True)
     cmd = os.environ.get("COMSPEC", "cmd.exe")
     result = subprocess.run(
@@ -164,6 +182,8 @@ def uninstall(target: Path) -> None:
             else:
                 os.rmdir(target)
         except OSError:
+            if os.name != "nt":
+                raise
             cmd = os.environ.get("COMSPEC", "cmd.exe")
             result = subprocess.run(
                 [cmd, "/c", "rmdir", str(target)],
@@ -191,7 +211,7 @@ def uninstall(target: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"Install/uninstall {PLUGIN_NAME} plugin")
     parser.add_argument("--dry-run", action="store_true", help="print the plan only, write nothing")
-    parser.add_argument("--mode", choices=("copy", "junction"), default="copy")
+    parser.add_argument("--mode", choices=("copy", "junction", "symlink"), default="copy")
     parser.add_argument("--uninstall", action="store_true")
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     parser.add_argument("--target", type=Path, default=DEFAULT_TARGET)
@@ -238,6 +258,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.mode == "junction":
             junction_install(source, target, files)
+        elif args.mode == "symlink":
+            symlink_install(source, target, files)
         else:
             copy_install(source, target, files)
             print(f"installed {len(files)} files to {target}")

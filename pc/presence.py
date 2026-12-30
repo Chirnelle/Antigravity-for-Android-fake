@@ -21,15 +21,19 @@ State hysteresis:
 from __future__ import annotations
 
 import argparse
-import ctypes
-import ctypes.wintypes as wt
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 IS_WINDOWS = os.name == "nt"
+
+if IS_WINDOWS:
+    import ctypes
+    import ctypes.wintypes as wt
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_STATE_FILE = SCRIPT_DIR / ".presence_state.json"
 
@@ -220,6 +224,147 @@ def fullscreen_foreground() -> dict:
         return result
 
 
+def _linux_session_locked() -> bool:
+    """True when the current Linux graphical session reports LockedHint=yes.
+
+    Uses loginctl show-session <id> -p LockedHint --value. Falls back to listing
+    sessions via loginctl and checking the active graphical one. Fails silently
+    to False on any error so non-systemd or headless hosts are unaffected.
+    """
+    try:
+        session_id = os.environ.get("XDG_SESSION_ID", "")
+        candidates: list[str] = []
+        if session_id:
+            candidates.append(session_id)
+        # Also discover the active graphical session as a fallback.
+        if shutil.which("loginctl"):
+            r = subprocess.run(
+                ["loginctl", "list-sessions", "--no-legend"],
+                capture_output=True, text=True, timeout=0.5,
+            )
+            if r.returncode == 0:
+                for line in r.stdout.splitlines():
+                    parts = line.split()
+                    # Columns: UID USER SEAT TTY STATE ACTIVE TYPE ... (SESSION may be first col on some versions)
+                    # Look for a session id token; column layout varies, so try each token.
+                    for tok in parts:
+                        if tok.isdigit():
+                            candidates.append(tok)
+        seen: set[str] = set()
+        for sid in candidates:
+            if sid in seen:
+                continue
+            seen.add(sid)
+            r = subprocess.run(
+                ["loginctl", "show-session", sid, "-p", "LockedHint", "--value"],
+                capture_output=True, text=True, timeout=0.5,
+            )
+            if r.returncode == 0 and r.stdout.strip() == "yes":
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _linux_idle_seconds() -> float | None:
+    """Seconds since last keyboard/mouse input on Linux, or None if unavailable.
+
+    Tries xprintidle first (milliseconds), then Mutter IdleMonitor via gdbus,
+    then the freedesktop ScreenSaver D-Bus interface via gdbus/qdbus/busctl.
+    """
+    timeout = 0.5
+
+    # 1) xprintidle -> milliseconds
+    if shutil.which("xprintidle"):
+        try:
+            r = subprocess.run(
+                ["xprintidle"], capture_output=True, text=True, timeout=timeout,
+            )
+            if r.returncode == 0:
+                ms = float(r.stdout.strip())
+                return round(ms / 1000.0, 3)
+        except Exception:
+            pass
+
+    # 2) GNOME Mutter IdleMonitor.GetIdletime (ms)
+    if shutil.which("gdbus"):
+        try:
+            r = subprocess.run(
+                [
+                    "gdbus", "call", "--session",
+                    "--dest", "org.gnome.Mutter.IdleMonitor",
+                    "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
+                    "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime",
+                ],
+                capture_output=True, text=True, timeout=timeout,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                # Output looks like: (uint64 1234,)
+                val = r.stdout.strip().strip("()")
+                for tok in val.replace(",", " ").split():
+                    if tok.lstrip("+-").isdigit():
+                        return round(int(tok) / 1000.0, 3)
+        except Exception:
+            pass
+
+    # 3) freedesktop ScreenSaver.GetSessionIdleTime via gdbus (ms)
+    if shutil.which("gdbus"):
+        try:
+            r = subprocess.run(
+                [
+                    "gdbus", "call", "--session",
+                    "--dest", "org.freedesktop.ScreenSaver",
+                    "--object-path", "/org/freedesktop/ScreenSaver",
+                    "--method", "org.freedesktop.ScreenSaver.GetSessionIdleTime",
+                ],
+                capture_output=True, text=True, timeout=timeout,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                val = r.stdout.strip().strip("()")
+                for tok in val.replace(",", " ").split():
+                    if tok.lstrip("+-").isdigit():
+                        return round(int(tok) / 1000.0, 3)
+        except Exception:
+            pass
+
+    # 4) qdbus fallback
+    if shutil.which("qdbus"):
+        try:
+            r = subprocess.run(
+                [
+                    "qdbus", "org.freedesktop.ScreenSaver",
+                    "/ScreenSaver", "org.freedesktop.ScreenSaver.GetSessionIdleTime",
+                ],
+                capture_output=True, text=True, timeout=timeout,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                ms = float(r.stdout.strip())
+                return round(ms / 1000.0, 3)
+        except Exception:
+            pass
+
+    # 5) busctl fallback
+    if shutil.which("busctl"):
+        try:
+            r = subprocess.run(
+                [
+                    "busctl", "--user", "call",
+                    "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver",
+                    "org.freedesktop.ScreenSaver", "GetSessionIdleTime",
+                ],
+                capture_output=True, text=True, timeout=timeout,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                # Output: u 1234
+                parts = r.stdout.split()
+                if len(parts) >= 2 and parts[1].lstrip("+-").isdigit():
+                    return round(int(parts[1]) / 1000.0, 3)
+        except Exception:
+            pass
+
+    return None
+
+
 def _env_process_hints() -> set[str]:
     raw = os.environ.get("PC_PRESENCE_ACTIVE_PROCESSES", "")
     return {part.strip().lower() for part in raw.split(",") if part.strip()}
@@ -278,8 +423,23 @@ def get_presence(
 
     now = time.time()
     if not IS_WINDOWS:
-        using_pc = True
-        reason = "non-windows-fallback"
+        linux_locked = _linux_session_locked()
+        linux_idle = _linux_idle_seconds()
+        if linux_locked:
+            locked = True
+            using_pc = False
+            reason = "linux-screen-locked"
+        elif linux_idle is not None and linux_idle >= threshold:
+            using_pc = False
+            idle = linux_idle
+            reason = "linux-idle"
+        elif linux_idle is not None:
+            using_pc = True
+            idle = linux_idle
+            reason = "linux-active"
+        else:
+            using_pc = True
+            reason = "non-windows-fallback"
     elif not session_active:
         using_pc = False
         reason = "session-inactive"

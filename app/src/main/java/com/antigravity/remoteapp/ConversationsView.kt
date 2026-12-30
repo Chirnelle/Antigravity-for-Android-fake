@@ -150,6 +150,10 @@ class ConversationsView(context: Context) : FrameLayout(context) {
     private var dragSession: DragSession? = null
     private var customOrder: MutableList<String> = loadCustomOrder()
     private val localUnreadOverrides: MutableMap<String, Boolean> = HashMap()
+    private val localPinOverrides: MutableMap<String, Boolean> = HashMap()
+    private var pcPinnedOrder: List<String> = emptyList()
+    private val sectionHeaderCache: MutableMap<Int, TextView> = HashMap()
+    private val SECTION_HEADER_TAG = "ag_conv_section_header"
     private var query: String = ""
     private var selectedDeviceKey: String = ConversationDeviceParser.KEY_ALL
     private var deviceLabels: LinkedHashMap<String, String> = LinkedHashMap()
@@ -989,44 +993,79 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         renderList()
     }
 
+    fun setPcPinnedOrder(ids: List<String>) {
+        if (ids == pcPinnedOrder) return
+        pcPinnedOrder = ids
+        renderList()
+    }
+
+    private fun canonicalCid(id: String): String = id.substringAfterLast('~').trim()
+
+    private fun itemSection(item: ConversationItem): Int = when {
+        item.pinned -> 0 // Pinned
+        item.running -> 1 // Running
+        else -> 2 // Idle
+    }
+
+    private fun sectionTitle(section: Int): String = when (section) {
+        0 -> "Pinned"
+        1 -> "Running"
+        else -> "Idle"
+    }
+
     private fun orderedItems(): List<ConversationItem> {
+        val pcPinRank = HashMap<String, Int>(pcPinnedOrder.size)
+        pcPinnedOrder.forEachIndexed { idx, rawId ->
+            val clean = canonicalCid(rawId)
+            if (clean.isNotEmpty() && !pcPinRank.containsKey(clean)) {
+                pcPinRank[clean] = idx
+            }
+        }
         val withOverrides = allItems.map { item ->
-            val override = localUnreadOverrides[item.id]
-            if (override != null) item.copy(unread = override) else item
-        }
-        if (customOrder.isEmpty()) {
-            return withOverrides.sortedWith(
-                compareByDescending<ConversationItem> { it.pinned }
-                    .thenByDescending { if (it.pinned) false else it.running }
-                    .thenByDescending { it.updatedAt }
-            )
-        }
-        // Auto-float any unpinned conversation whose updatedAt increased or became active/running.
-        val promoted = ArrayList<String>()
-        for (item in withOverrides) {
-            val prev = knownUpdatedAt[item.id]
-            val becameMoreRecent = prev != null && item.updatedAt > prev
-            if (!item.pinned && (becameMoreRecent || (item.running && prev != null))) {
-                promoted.add(item.id)
+            val unreadOverride = localUnreadOverrides[item.id]
+            val pinOverride = localPinOverrides[item.id]
+            val resolvedPinned = when {
+                pinOverride != null -> pinOverride
+                pcPinRank.containsKey(canonicalCid(item.id)) -> true
+                else -> item.pinned
             }
-            if (item.updatedAt > 0L) knownUpdatedAt[item.id] = item.updatedAt
+            val nextUnread = unreadOverride ?: item.unread
+            if (resolvedPinned != item.pinned || nextUnread != item.unread) {
+                item.copy(pinned = resolvedPinned, unread = nextUnread)
+            } else item
         }
-        if (promoted.isNotEmpty()) {
-            val updatedOrder = customOrder.toMutableList()
-            for (id in promoted) {
-                updatedOrder.remove(id)
-                updatedOrder.add(0, id)
-            }
-            saveCustomOrder(updatedOrder)
-        }
-        val rank = HashMap<String, Int>(customOrder.size)
-        customOrder.forEachIndexed { idx, id -> rank[id] = idx }
+        val customRank = HashMap<String, Int>(customOrder.size)
+        customOrder.forEachIndexed { idx, id -> customRank[id] = idx }
         val baseIndex = HashMap<String, Int>(withOverrides.size)
         withOverrides.forEachIndexed { idx, it -> baseIndex[it.id] = idx }
-        return withOverrides.sortedWith(
-            compareByDescending<ConversationItem> { it.pinned }
-                .thenBy { rank[it.id] ?: (100000 + (baseIndex[it.id] ?: 0)) }
-        )
+
+        // Official 3-section structure:
+        // 0 = Pinned (PC pin order -> custom order -> original order)
+        // 1 = Running (non-pinned running, newest first)
+        // 2 = Idle (non-pinned idle, strictly newest first)
+        return withOverrides.sortedWith { a, b ->
+            val sa = itemSection(a)
+            val sb = itemSection(b)
+            if (sa != sb) return@sortedWith sa.compareTo(sb)
+            when (sa) {
+                0 -> {
+                    val pa = pcPinRank[canonicalCid(a.id)]
+                    val pb = pcPinRank[canonicalCid(b.id)]
+                    if (pa != null && pb != null && pa != pb) return@sortedWith pa.compareTo(pb)
+                    if (pa != null && pb == null) return@sortedWith -1
+                    if (pa == null && pb != null) return@sortedWith 1
+                    val ca = customRank[a.id]
+                    val cb = customRank[b.id]
+                    if (ca != null && cb != null && ca != cb) return@sortedWith ca.compareTo(cb)
+                    (baseIndex[a.id] ?: 0).compareTo(baseIndex[b.id] ?: 0)
+                }
+                else -> {
+                    val timeCmp = b.updatedAt.compareTo(a.updatedAt)
+                    if (timeCmp != 0) timeCmp
+                    else (baseIndex[a.id] ?: 0).compareTo(baseIndex[b.id] ?: 0)
+                }
+            }
+        }
     }
 
     private fun renderList() {
@@ -1116,23 +1155,50 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         }
     }
 
-    /** Reuses cached row views and divider views, interleaving one divider between adjacent rows. */
+    /** Reuses cached row views, section headers (Pinned / Running / Idle), and dividers. */
     private fun bindRowsAndDividers(items: List<ConversationItem>) {
-        val desiredViews = ArrayList<View>(items.size * 2 - 1)
+        val desiredViews = ArrayList<View>(items.size * 2 + 3)
         val activeIds = HashSet<String>(items.size)
         val existingDividers = ArrayList<ConversationDividerView>()
         for (i in 1 until listContainer.childCount) {
             (listContainer.getChildAt(i) as? ConversationDividerView)?.let { existingDividers.add(it) }
         }
         var dividerCursor = 0
+        var lastSection = -1
         for (i in items.indices) {
             val item = items[i]
+            val sec = itemSection(item)
+            if (sec != lastSection) {
+                val isFirstSection = lastSection == -1
+                val header = sectionHeaderCache.getOrPut(sec) {
+                    TextView(context).apply {
+                        tag = SECTION_HEADER_TAG
+                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
+                        typeface = ShellFonts.medium(context)
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                }
+                header.text = sectionTitle(sec)
+                header.setTextColor(palette.textSecondary)
+                header.setPadding(
+                    context.shellDp(18),
+                    context.shellDp(if (isFirstSection) 8 else 16),
+                    context.shellDp(18),
+                    context.shellDp(4)
+                )
+                desiredViews.add(header)
+                lastSection = sec
+            }
             activeIds.add(item.id)
             val cached = rowCache[item.id]
             val view = if (cached != null && cached.item == item) cached.view else buildRow(item)
             rowCache[item.id] = CachedRow(item, view)
             desiredViews.add(view)
-            if (i < items.lastIndex) {
+            val nextSameSection = i < items.lastIndex && itemSection(items[i + 1]) == sec
+            if (nextSameSection) {
                 val divider = if (dividerCursor < existingDividers.size) {
                     existingDividers[dividerCursor++]
                 } else {
@@ -1490,6 +1556,7 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         addMenuItem("Rename", palette.text) { showRenameDialog(item) }
         addMenuItem(if (item.pinned) "Unpin" else "Pin", palette.text) {
             val nextPinned = !item.pinned
+            localPinOverrides[item.id] = nextPinned
             allItems = allItems.map { if (it.id == item.id) it.copy(pinned = nextPinned) else it }
             ShellCache.setConversationPinned(context, item.id, nextPinned)
             renderList()
@@ -1610,6 +1677,8 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                 val c = listContainer.getChildAt(i)
                 if (c is ConversationDividerView) {
                     if (rows.isNotEmpty()) dividers[rows.size - 1] = c
+                } else if (c.tag == SECTION_HEADER_TAG) {
+                    // Skip Pinned / Running / Idle section headers during drag indexing.
                 } else {
                     rows.add(c)
                     dividers.add(null)
@@ -1624,9 +1693,9 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                 firstTop = origTop[0]
                 order = IntArray(n) { it }
                 slot = a
-                val pinned = snapshot[a].pinned
-                gMin = snapshot.indexOfFirst { it.pinned == pinned }.coerceAtLeast(0)
-                gMax = snapshot.indexOfLast { it.pinned == pinned }.coerceAtLeast(gMin)
+                val sec = itemSection(snapshot[a])
+                gMin = snapshot.indexOfFirst { itemSection(it) == sec }.coerceAtLeast(0)
+                gMax = snapshot.indexOfLast { itemSection(it) == sec }.coerceAtLeast(gMin)
                 dividerAlpha = FloatArray(n) { 1f }
                 driver = ReorderSpringDriver(n) { k, v ->
                     rows[k].translationY = v

@@ -327,6 +327,25 @@ object BridgeClient {
         postAsync(context, "POST", "/automations/delete", body = JSONObject().put("id", id), onResult = onResult)
     }
 
+    fun requestPinnedConversations(context: Context, onResult: (List<String>?) -> Unit) {
+        postAsync(context, "GET", "/pins") { raw ->
+            if (raw.isNullOrBlank()) {
+                onResult(null)
+                return@postAsync
+            }
+            val ids = try {
+                val obj = JSONObject(raw)
+                val arr = obj.optJSONArray("pinned")
+                if (arr != null) {
+                    List(arr.length()) { i -> arr.optString(i, "").trim() }.filter { it.isNotEmpty() }
+                } else null
+            } catch (_: Exception) {
+                null
+            }
+            onResult(ids)
+        }
+    }
+
     fun requestPluginsInventory(context: Context, force: Boolean = false, onResult: (String?) -> Unit) {
         val q = if (force) mapOf("force" to "1") else emptyMap()
         postAsync(context, "GET", "/plugins/inventory", q, onResult = onResult)

@@ -126,9 +126,11 @@ object BridgeAutoDiscovery {
     private fun handleAnnouncePayload(app: Context, obj: JSONObject) {
         val lanUrl = obj.optString("url", "").trim().trimEnd('/')
         val tunnelUrl = obj.optString("tunnel_url", "").trim().trimEnd('/')
+        val relayUrl = obj.optString("relay_url", "").trim().trimEnd('/')
         val pairCode = obj.optString("pair_code", "").trim()
         if (lanUrl.isNotEmpty()) AppPrefs.saveBridgeLanUrl(app, lanUrl)
         if (tunnelUrl.isNotEmpty()) AppPrefs.saveBridgeTunnelUrl(app, tunnelUrl)
+        if (relayUrl.startsWith("https://", ignoreCase = true)) AppPrefs.saveBridgeRelayUrl(app, relayUrl)
 
         val token = AppPrefs.bridgeToken(app)
         if (lanUrl.isNotEmpty() && token.isNotEmpty() && isBridgeHealthy(lanUrl, token)) {
@@ -168,14 +170,24 @@ object BridgeAutoDiscovery {
             try {
                 val existingUrl = AppPrefs.bridgeUrl(app)
                 val existingToken = AppPrefs.bridgeToken(app)
+                val savedRelayUrl = AppPrefs.bridgeRelayUrl(app)
                 if (!force && existingUrl.isNotEmpty() && existingToken.isNotEmpty()) {
+                    // If currently on Cloud Run fallback, check if Cloudflare has recovered so normal traffic returns to Cloudflare.
+                    if (savedRelayUrl.isNotEmpty() && existingUrl.equals(savedRelayUrl, ignoreCase = true)) {
+                        val promoted = tryPromoteFromRelayDirectory(app, savedRelayUrl, existingToken, allowRelayFallback = false)
+                        if (promoted != null) {
+                            result = DiscoveryResult(true, promoted, "")
+                            updateConnected(true)
+                            return@Thread
+                        }
+                    }
                     if (isBridgeHealthy(existingUrl, existingToken)) {
                         result = DiscoveryResult(true, existingUrl, "")
                         updateConnected(true)
                         return@Thread
                     }
                 }
-                // Automatic failover across remembered LAN and Tunnel endpoints before UDP probe.
+                // Automatic failover across remembered LAN and Cloudflare Tunnel endpoints first.
                 if (existingToken.isNotEmpty()) {
                     for (candidate in listOf(AppPrefs.bridgeLanUrl(app), AppPrefs.bridgeTunnelUrl(app))) {
                         if (candidate.isNotEmpty() && candidate != existingUrl && isBridgeHealthy(candidate, existingToken)) {
@@ -186,15 +198,26 @@ object BridgeAutoDiscovery {
                             return@Thread
                         }
                     }
+                    // Dual-insurance Cloud Run lookup: fetch latest verified Cloudflare URL, or seamlessly fail over to Cloud Run tunnel.
+                    if (savedRelayUrl.isNotEmpty()) {
+                        val resolved = tryPromoteFromRelayDirectory(app, savedRelayUrl, existingToken, allowRelayFallback = true)
+                        if (resolved != null) {
+                            result = DiscoveryResult(true, resolved, "")
+                            updateConnected(true)
+                            return@Thread
+                        }
+                    }
                 }
                 val announced = broadcastProbe()
                 if (announced != null) {
                     val url = announced.optString("url", "").trim().trimEnd('/')
                     val tunnelUrl = announced.optString("tunnel_url", "").trim().trimEnd('/')
+                    val relayUrl = announced.optString("relay_url", "").trim().trimEnd('/')
                     val host = announced.optString("host", "").trim()
                     val pairCode = announced.optString("pair_code", "").trim()
                     if (url.isNotEmpty()) AppPrefs.saveBridgeLanUrl(app, url)
                     if (tunnelUrl.isNotEmpty()) AppPrefs.saveBridgeTunnelUrl(app, tunnelUrl)
+                    if (relayUrl.startsWith("https://", ignoreCase = true)) AppPrefs.saveBridgeRelayUrl(app, relayUrl)
                     if (url.isNotEmpty() && pairCode.isNotEmpty()) {
                         val exchangedToken = exchangePairCode(app, url, pairCode)
                         if (exchangedToken.isNotEmpty()) {
@@ -218,6 +241,67 @@ object BridgeAutoDiscovery {
                 onDone?.let { cb -> mainHandler.post { cb(result) } }
             }
         }.start()
+    }
+
+    /**
+     * Queries Cloud Run `GET /_relay/endpoint` (lightweight directory; no persistent WS needed):
+     * 1. Prefers fresh verified Cloudflare URL (`cf_url`) whenever `cf_healthy == true`.
+     * 2. Falls back to Cloud Run relay URL itself only when `allowRelayFallback == true` and PC tunnel is active.
+     */
+    private fun tryPromoteFromRelayDirectory(
+        app: Context,
+        relayUrl: String,
+        token: String,
+        allowRelayFallback: Boolean
+    ): String? {
+        val cleanRelay = relayUrl.trim().trimEnd('/')
+        if (!cleanRelay.startsWith("https://", ignoreCase = true) || token.isEmpty()) return null
+        val info = queryRelayEndpoint(cleanRelay, token) ?: return null
+        val cfUrl = info.optString("cf_url", "").trim().trimEnd('/')
+        val cfHealthy = info.optBoolean("cf_healthy", false)
+        val fallbackActive = info.optBoolean("fallback_active", false)
+        val pcConnected = info.optBoolean("pc_connected", false)
+        val updatedAt = info.optLong("updated_at", 0L)
+
+        if (cfHealthy && cfUrl.startsWith("https://", ignoreCase = true)) {
+            if (PushService.verifyBridgeIdentity(cfUrl, token) && isBridgeHealthy(cfUrl, token)) {
+                AppPrefs.saveBridgeTunnelUrl(app, cfUrl)
+                AppPrefs.saveBridgeUrl(app, cfUrl)
+                if (updatedAt > 0L) AppPrefs.saveBridgeUrlUpdatedAt(app, updatedAt)
+                Log.i(TAG, "Dual-insurance Cloud Run directory switched Bridge to Cloudflare $cfUrl")
+                return cfUrl
+            }
+        }
+        if (allowRelayFallback && (fallbackActive || pcConnected)) {
+            if (PushService.verifyBridgeIdentity(cleanRelay, token) && isBridgeHealthy(cleanRelay, token)) {
+                AppPrefs.saveBridgeUrl(app, cleanRelay)
+                if (updatedAt > 0L) AppPrefs.saveBridgeUrlUpdatedAt(app, updatedAt)
+                Log.i(TAG, "Dual-insurance failover switched Bridge to Cloud Run fallback $cleanRelay")
+                return cleanRelay
+            }
+        }
+        return null
+    }
+
+    private fun queryRelayEndpoint(relayUrl: String, token: String): JSONObject? {
+        return try {
+            val conn = (URL("$relayUrl/_relay/endpoint").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2500
+                readTimeout = 2500
+                instanceFollowRedirects = false
+                setRequestProperty("X-Bridge-Token", token)
+            }
+            try {
+                if (conn.responseCode !in 200..299) return null
+                val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().take(8192) }
+                JSONObject(text)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun isBridgeHealthy(baseUrl: String, token: String): Boolean {

@@ -47,7 +47,12 @@ class PushService : FirebaseMessagingService() {
         val sessionId = data["session_id"]?.trim().orEmpty()
         val eventType = data["event_type"]?.trim().orEmpty().take(32)
         if (eventType == EVENT_BRIDGE_URL_UPDATE) {
-            handleBridgeUrlUpdate(data["bridge_url"]?.trim().orEmpty())
+            handleBridgeUrlUpdate(
+                newUrlRaw = data["bridge_url"]?.trim().orEmpty(),
+                relayUrlRaw = data["relay_url"]?.trim().orEmpty(),
+                tsSec = data["ts"]?.trim()?.toLongOrNull() ?: 0L,
+                fallbackActive = parseBool(data["fallback_active"]) ?: false
+            )
             return
         }
         warmConnectionForPush(message)
@@ -103,7 +108,12 @@ class PushService : FirebaseMessagingService() {
         }
     }
 
-    private fun handleBridgeUrlUpdate(newUrlRaw: String) {
+    private fun handleBridgeUrlUpdate(
+        newUrlRaw: String,
+        relayUrlRaw: String = "",
+        tsSec: Long = 0L,
+        fallbackActive: Boolean = false
+    ) {
         val cleanUrl = newUrlRaw.trim().trimEnd('/')
         if (!cleanUrl.startsWith("https://", ignoreCase = true)) {
             Log.w(TAG, "Ignoring non-HTTPS bridge_url_update push")
@@ -116,47 +126,27 @@ class PushService : FirebaseMessagingService() {
             Log.w(TAG, "Ignoring bridge_url_update: device not paired via QR yet")
             return
         }
-        // Verify the new URL is our paired PC WITHOUT sending the token to it: the server
-        // must answer HMAC-SHA256(token, "ag-bridge-identity:" + nonce). A fake URL learns nothing.
-        val verified = try {
-            val nonce = ByteArray(24).also { java.security.SecureRandom().nextBytes(it) }
-                .let { android.util.Base64.encodeToString(it, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING) }
-            val conn = (URL("$cleanUrl/identity/challenge?nonce=$nonce").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 5000
-                readTimeout = 5000
-                instanceFollowRedirects = false
-            }
-            try {
-                if (conn.responseCode !in 200..299) {
-                    false
-                } else {
-                    val body = conn.inputStream.bufferedReader().use { it.readText().take(4096) }
-                    val mac = org.json.JSONObject(body).optString("mac", "")
-                    val expected = javax.crypto.Mac.getInstance("HmacSHA256").run {
-                        init(javax.crypto.spec.SecretKeySpec(storedToken.toByteArray(Charsets.UTF_8), "HmacSHA256"))
-                        doFinal("ag-bridge-identity:$nonce".toByteArray(Charsets.UTF_8))
-                    }.joinToString("") { "%02x".format(it) }
-                    java.security.MessageDigest.isEqual(
-                        expected.toByteArray(Charsets.US_ASCII),
-                        mac.lowercase().toByteArray(Charsets.US_ASCII)
-                    )
-                }
-            } finally {
-                conn.disconnect()
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to verify pushed bridge URL: ${e.javaClass.simpleName}")
-            false
-        }
-        if (!verified) {
-            Log.w(TAG, "Rejected bridge_url_update: health check with paired token failed")
+        if (tsSec > 0L && tsSec < AppPrefs.bridgeUrlUpdatedAt(app)) {
+            Log.i(TAG, "Ignoring stale bridge_url_update push (ts=$tsSec)")
             return
         }
-        AppPrefs.get(app).edit()
-            .putString(AppPrefs.KEY_BRIDGE_URL, cleanUrl)
-            .apply()
-        Log.i(TAG, "Updated PC Bridge URL via verified FCM push")
+        // Verify the new URL is our paired PC WITHOUT sending the token to it.
+        if (!verifyBridgeIdentity(cleanUrl, storedToken)) {
+            Log.w(TAG, "Rejected bridge_url_update: identity challenge with paired token failed")
+            return
+        }
+        val cleanRelay = relayUrlRaw.trim().trimEnd('/')
+        if (cleanRelay.startsWith("https://", ignoreCase = true)) {
+            AppPrefs.saveBridgeRelayUrl(app, cleanRelay)
+        }
+        if (!fallbackActive) {
+            AppPrefs.saveBridgeTunnelUrl(app, cleanUrl)
+        }
+        AppPrefs.saveBridgeUrl(app, cleanUrl)
+        if (tsSec > 0L) {
+            AppPrefs.saveBridgeUrlUpdatedAt(app, tsSec)
+        }
+        Log.i(TAG, "Updated PC Bridge URL via verified FCM push (fallback=$fallbackActive)")
         val broadcast = Intent(ACTION_BRIDGE_URL_UPDATED)
             .setPackage(app.packageName)
             .putExtra(EXTRA_BRIDGE_URL, cleanUrl)
@@ -168,5 +158,50 @@ class PushService : FirebaseMessagingService() {
         const val EVENT_BRIDGE_URL_UPDATE = "bridge_url_update"
         const val ACTION_BRIDGE_URL_UPDATED = "com.antigravity.remoteapp.ACTION_BRIDGE_URL_UPDATED"
         const val EXTRA_BRIDGE_URL = "bridge_url"
+
+        /**
+         * Verifies a candidate bridge URL belongs to our paired PC WITHOUT sending the token:
+         * the server must answer HMAC-SHA256(token, "ag-bridge-identity:" + nonce).
+         */
+        fun verifyBridgeIdentity(baseUrl: String, storedToken: String): Boolean {
+            val cleanUrl = baseUrl.trim().trimEnd('/')
+            if (cleanUrl.isEmpty() || storedToken.isEmpty()) return false
+            return try {
+                val nonce = ByteArray(24).also { java.security.SecureRandom().nextBytes(it) }
+                    .let {
+                        android.util.Base64.encodeToString(
+                            it,
+                            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+                        )
+                    }
+                val conn = (URL("$cleanUrl/identity/challenge?nonce=$nonce").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                    instanceFollowRedirects = false
+                }
+                try {
+                    if (conn.responseCode !in 200..299) {
+                        false
+                    } else {
+                        val body = conn.inputStream.bufferedReader().use { it.readText().take(4096) }
+                        val mac = org.json.JSONObject(body).optString("mac", "")
+                        val expected = javax.crypto.Mac.getInstance("HmacSHA256").run {
+                            init(javax.crypto.spec.SecretKeySpec(storedToken.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+                            doFinal("ag-bridge-identity:$nonce".toByteArray(Charsets.UTF_8))
+                        }.joinToString("") { "%02x".format(it) }
+                        java.security.MessageDigest.isEqual(
+                            expected.toByteArray(Charsets.US_ASCII),
+                            mac.lowercase().toByteArray(Charsets.US_ASCII)
+                        )
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to verify bridge URL identity: ${e.javaClass.simpleName}")
+                false
+            }
+        }
     }
 }

@@ -31,8 +31,10 @@ data class AccountSlot(
     val addedAt: Long = System.currentTimeMillis(),
     val lastUsedAt: Long = System.currentTimeMillis()
 ) {
+    fun isSignedIn(): Boolean = email.isNotBlank() || name.isNotBlank()
+
     fun displayName(): String =
-        name.ifBlank { email.substringBefore('@').ifBlank { if (id == AccountRegistry.DEFAULT_ACCOUNT_ID) "Primary Account" else id } }
+        name.ifBlank { email.substringBefore('@') }
 
     fun shortBadge(): String =
         email.substringBefore('@').ifBlank { displayName() }.take(18)

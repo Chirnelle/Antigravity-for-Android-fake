@@ -4,7 +4,7 @@
 
 **English** | [简体中文](README.md)
 
-An Android native shell + Windows host bridge toolkit for `https://antigravity.google.com` (Antigravity Remote Control). It does not modify the official frontend or call undocumented APIs. Instead, it runs the **official page inside a headless WebView engine** while using a native shell, Cloudflare Tunnel, self-hosted FCM push, PC Bridge, and a remote terminal to connect the phone to the local model proxy and Windows host environment.
+An Android native shell + **Linux / Windows cross-platform** host bridge toolkit for `https://antigravity.google.com` (Antigravity Remote Control). It does not modify the official frontend or call undocumented APIs. Instead, it runs the **official page inside a headless WebView engine** while using a native shell, **Cloudflare Tunnel primary transport + FCM / Cloud Run dual-insurance delivery and seamless fallback**, self-hosted FCM push, PC Bridge, and a remote terminal to connect the phone to the local model proxy and host environment.
 
 > This is an unofficial experimental project, not affiliated with Google / Antigravity. Use it only with your own accounts and devices, and comply with applicable terms of service.
 
@@ -13,7 +13,9 @@ An Android native shell + Windows host bridge toolkit for `https://antigravity.g
 ## 1. Feature Overview
 
 - **Model selection within conversations**: a model selector in the conversation top bar lets you switch the model used by the current conversation.
-- **Remote terminal**: after biometric verification, operate PowerShell / CMD terminals on the PC directly from the phone.
+- **Official 3-section conversation list & PC pin sync**: groups conversations into `Pinned` (synced from PC via `GET /pins`) → `Running` (active unpinned) → `Idle` (unpinned sorted newest-first).
+- **Mandatory initial sign-in with device Google account picker**: prompts with the device's signed-in Google account list when unauthenticated and hides placeholder `Primary Account` entries.
+- **Cross-platform remote terminal (Linux & Windows)**: after biometric verification, operate PowerShell / CMD (Windows) or bash / zsh / sh (Linux) terminals directly from the phone.
 - **Start new conversations on the PC**: create a new conversation on the PC through the New chat entry and continue operating it from the phone.
 
 ### 1.1 Android App
@@ -42,24 +44,24 @@ An Android native shell + Windows host bridge toolkit for `https://antigravity.g
 - **Conversation context usage**
   - `context_usage.js` binds context-usage pills to conversation ID + model name, supports official response detection and PC Bridge estimation fallback, and avoids cross-conversation value leakage.
 
-### 1.2 Windows / PC Side
+### 1.2 PC Side (Linux & Windows)
 
 - **PC Bridge service** (`pc/bridge_server.py`)
-  - Pure Python standard-library HTTP service providing token auth, health check, context usage, recent conversations, PC status, notifications, FCM device registration, pairing codes, remote terminal, and other endpoints.
-  - Optional `--no-terminal` disables terminal endpoints.
-- **Cloudflare Tunnel automatic integration** (`pc/bridge_autostart.py`)
-  - Watches for the Antigravity process and automatically starts Bridge and `cloudflared`; stops them on exit.
-  - Supports temporary Quick Tunnel (`https://*.trycloudflare.com`) and named persistent tunnels; automatically parses and saves the tunnel URL and pushes it to paired phones via FCM.
-- **One-click self-hosted Firebase setup** (`pc/setup_firebase.py` / `pc/setup_firebase.cmd`)
-  - Creates a dedicated Firebase project and Android app under each user's own Google account, plus a sanitized client config and a least-privilege FCM sender service account.
-  - Uses an isolated local `gcloud` config directory; when `gcloud` is missing, Windows can optionally download the official portable build into local app data, keeping credentials out of the repository.
-- **Self-hosted FCM push** (`pc/fcm_push.py`)
-  - Sends data-only high-priority messages using the Firebase HTTP v1 API and a local service account; no shared Topic; unicast per device token.
-  - `pc/presence.py` detects whether the PC is in use and dynamically selects loud or silent notification channels.
-- **Remote terminal sessions**
-  - Runs PowerShell / CMD as hidden-window child processes on the PC, supporting input, incremental output reads, SSE streaming, and idle reclamation.
-- **Host keep-alive check** (`pc/keep_remote_alive.ps1`)
-  - Read-only checks on port 50999, proxy/protected services, and TUN adapters; supports safe `-Ensure` recovery and a heartbeat file.
+  - Pure Python stdlib HTTP/SSE service providing token auth, zero-leak HMAC identity challenge (`/identity/challenge`), health check, PC pin sync (`/pins`), context usage, recent conversations, PC status, notifications, FCM registration, pairing codes, plugins/automations management, and cross-platform remote terminal endpoints.
+  - Default primary port `19876` with automatic backup port `19877` (writes active port to `pc/bridge-port.txt`); optional `--no-terminal` disables terminal endpoints.
+- **Cloudflare + Cloud Run / FCM Dual-Insurance Supervisor** (`pc/bridge_autostart.py` + `pc/relay_client.py` + `relay/`)
+  - **Strict login gate**: verifies both Antigravity process and local `language_server` sign-in state; stops all tunnels immediately when not logged in (never retries in background).
+  - **Cloudflare primary**: carries all normal remote traffic for free with zero hourly quota limits.
+  - **FCM + Cloud Run dual delivery**: whenever Cloudflare becomes ready, publishes the URL via both FCM push and a ~50 ms `POST /_relay/endpoint` call to Cloud Run (zero persistent WebSocket during normal operation so Cloud Run scales to 0).
+  - **Seamless fallback & auto-recovery**: if Cloudflare fails to connect or drops, PC temporarily launches `pc/relay_client.py` to tunnel through Cloud Run while retrying Cloudflare with exponential backoff (`15s → 300s`). Once Cloudflare recovers, PC dual-delivers the new URL, waits a 15 s handoff grace period, and closes the Cloud Run WebSocket.
+  - **Cross-platform autostart**: `--install-startup` registers a silent `.vbs` entry on Windows or a `systemd --user` service (with XDG `.desktop` fallback) on Linux.
+- **One-click self-hosted Firebase setup** (`pc/setup_firebase.py` / `pc/setup_firebase.cmd` / `pc/setup_firebase.sh`)
+  - Creates a dedicated Firebase project and Android app under each user's own Google account, plus a sanitized client config and least-privilege FCM sender service account.
+- **Self-hosted FCM push & presence** (`pc/fcm_push.py` / `pc/presence.py`)
+  - Sends data-only high-priority unicast messages via Firebase HTTP v1 API.
+  - `pc/presence.py` supports both Windows (Win32 idle/lock/fullscreen) and Linux (`loginctl` lock + `xprintidle`/`gdbus` idle detection).
+- **Cross-platform remote terminal**
+  - Runs PowerShell / CMD on Windows and `bash`/`zsh`/`sh` on Linux (automatically mapping legacy `"powershell"` requests and cleaning up process groups on close).
 
 ---
 
@@ -301,23 +303,55 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 adb shell am start -W -n com.antigravity.remoteapp/.MainActivity
 ```
 
-### 4.4 Start PC Bridge and Tunnel
+### 4.4 Network Connectivity Setup Guide (Linux & Windows)
 
-```powershell
-# Development / LAN direct connection (provide an explicit token, or use --pair to generate a pairing code)
-python pc\bridge_server.py --host 0.0.0.0 --port 8765 --token "<long-random-token>" --lan-auto-pair
+#### Step 1: LAN & Firewall Setup (Works on Same Wi-Fi)
 
-# Automatic supervisor (starts Bridge + cloudflared whenever Antigravity runs)
-python pc\bridge_autostart.py
+- **Linux (allow LAN ports if `ufw` is active)**:
+  ```bash
+  sudo ufw allow from 192.168.0.0/16 to any port 19876:19877 proto tcp
+  sudo ufw allow from 192.168.0.0/16 to any port 45877 proto udp
+  # Optional: if also using Tailscale
+  sudo ufw allow in on tailscale0 to any port 19876:19877 proto tcp
+  ```
+- **Start PC Bridge supervisor and pair once**:
+  ```bash
+  # Linux (use `python` on Windows)
+  python3 pc/bridge_autostart.py --install-startup   # Optional: register logon autostart
+  python3 pc/bridge_autostart.py                     # Auto-picks port 19876 (backup 19877)
+  python3 pc/open_pair_window.py                     # In a second terminal: opens 120s LAN pair window
+  ```
+  Open the Android app on the same Wi-Fi within 120 seconds; it automatically discovers `http://<PC-LAN-IP>:19876` and exchanges the one-time pairing code for an encrypted token.
 
-# Register Windows logon autostart and check status
-python pc\bridge_autostart.py --install-startup
-python pc\bridge_autostart.py --status
-```
+#### Step 2: Primary Remote Path (Cloudflare Tunnel)
 
-For first-time FCM setup, run `pc\setup_firebase.cmd` (or `python pc\setup_firebase.py`) from Section 2.4 before starting the bridge.
+Install `cloudflared` on `PATH` (Linux: `/usr/bin/cloudflared` or `~/.local/bin/cloudflared`; Windows: standard install path):
+- **Quick Tunnel (zero config)**: restart `bridge_autostart.py` to publish `https://*.trycloudflare.com` automatically.
+- **Named Tunnel (fixed domain, optional)**: place the tunnel token in `pc/cloudflared-token.txt` and fixed URL in `pc/bridge-public-url.txt`.
 
-On the phone, open the floating capsule → "PC Bridge & Push Settings" → enter `https://<trycloudflare-url>` and the matching token, or use "Scan to pair PC Bridge" to scan the one-time pairing QR code. For a permanent named tunnel, write the fixed domain to `pc/bridge-public-url.txt` and configure `CLOUDFLARE_TUNNEL_TOKEN` or `pc/cloudflared-token.txt`.
+#### Step 3: Cloud Run Dual-Insurance Relay (Google Cloud: Antigravity Apps, Optional)
+
+1. Deploy the zero-dependency `relay/` directory to **Google Cloud: Antigravity Apps / Cloud Run**:
+   ```bash
+   gcloud run deploy antigravity-remote-relay \
+     --source ./relay \
+     --region us-central1 \
+     --allow-unauthenticated \
+     --max-instances 1 \
+     --timeout 3600 \
+     --set-env-vars "RELAY_TOKEN=$(cat pc/bridge-token.txt)"
+   ```
+   Verify `https://<your-app>.cloud.run/_relay/status` returns `"configured": true`.
+2. Create `pc/relay-url.txt` containing `https://<your-app>.cloud.run`.
+3. Restart `bridge_autostart.py`:
+   - Normal traffic stays on Cloudflare; Cloud Run only receives a ~50 ms `POST /_relay/endpoint` update and scales back to 0 (near-zero free-tier usage).
+   - If Cloudflare fails or drops while Antigravity is logged in, PC opens `pc/relay_client.py` to keep the phone seamlessly connected via Cloud Run until Cloudflare recovers.
+
+#### Step 4: Self-Hosted FCM Push (Optional, for Notifications & Dual URL Delivery)
+
+- Windows: double-click `pc\setup_firebase.cmd` or run `python pc\setup_firebase.py`
+- Linux: run `./pc/setup_firebase.sh` or `python3 pc/setup_firebase.py`
+- Restart `bridge_autostart.py`; paired phones automatically fetch the public client config and register their FCM token.
 
 ### 4.5 Local Proxy and Model Link
 

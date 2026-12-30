@@ -1,0 +1,13 @@
+{
+  "name": "antigravity-remote-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Cloud Run / Antigravity Apps reverse-tunnel relay for Antigravity Remote PC Bridge.",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

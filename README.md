@@ -4,7 +4,7 @@
 
 **简体中文** | [English](README.en.md)
 
-一个面向 `https://antigravity.google.com`（Antigravity Remote Control）的 Android 原生外壳 + Windows 宿主机桥接工具集。它不是修改官方前端，也不是调用未公开接口，而是把**官方页面作为无头 WebView 引擎**运行，同时用原生外壳、Cloudflare Tunnel、自建 FCM 推送、PC Bridge 和远程终端把手机连接到本地模型代理与 Windows 宿主环境。
+一个面向 `https://antigravity.google.com`（Antigravity Remote Control）的 Android 原生外壳 + **Linux / Windows 双平台**宿主机桥接工具集。它不修改官方前端，也不调用未公开接口，而是把**官方页面作为无头 WebView 引擎**运行，同时用原生外壳、**Cloudflare Tunnel 主传输 + FCM / Cloud Run 双保险投递与无缝兜底**、自建 FCM 推送、PC Bridge 和远程终端把手机连接到本地模型代理与宿主环境。
 
 > 本项目为非官方实验性工具，与 Google / Antigravity 官方无关联。请仅在自有账号和自有设备上使用，并遵守相关服务条款。
 
@@ -13,7 +13,9 @@
 ## 1. 功能概览
 
 - **在会话中选择模型**：会话顶部提供模型选择入口，可切换当前会话使用的模型。
-- **远程终端**：通过生物识别验证后，可在手机端直接操作电脑上的 PowerShell / CMD 终端。
+- **官方三段会话分组 & PC 置顶同步**：原生会话列表严格按 `Pinned`（PC 置顶顺序）→ `Running`（运行中非置顶）→ `Idle`（未置顶按时间由新到旧）分组展示，并通过 `GET /pins` 自动同步桌面端置顶。
+- **首次强制登录 + 本机 Google 账号选择器**：未登录时直接弹出本机已登录的 Google 账号列表，不再显示无意义的 `Primary Account` 占位项。
+- **远程终端（Linux / Windows 双平台）**：通过生物识别验证后，可在手机端直接操作电脑上的 PowerShell / CMD（Windows）或 bash / zsh / sh（Linux）终端。
 - **在电脑上开启新会话**：通过 New chat 入口在电脑上新建会话，并在手机端继续操作。
 
 ### 1.1 Android 端
@@ -42,66 +44,66 @@
 - **会话上下文占用**
   - `context_usage.js` 按会话 ID + 模型名绑定展示上下文占用胶囊，支持官方响应识别与 PC Bridge 估算回退，避免跨会话串值。
 
-### 1.2 Windows / PC 端
+### 1.2 PC 端（Linux & Windows 双平台）
 
 - **PC Bridge 服务**（`pc/bridge_server.py`）
-  - 纯 Python 标准库 HTTP 服务，提供 Token 认证、健康检查、上下文占用、最近会话、PC 状态、通知、FCM 设备注册、配对码、远程终端等接口。
-  - 可选 `--no-terminal` 关闭终端端点。
-- **Cloudflare Tunnel 自动集成**（`pc/bridge_autostart.py`）
-  - 监听 Antigravity 进程，自动拉起 Bridge 与 `cloudflared`；退出时自动停止。
-  - 支持临时 Quick Tunnel（`https://*.trycloudflare.com`）与命名永久隧道；自动解析并保存隧道 URL，并通过 FCM 推送给已配对手机。
-- **一键自助 Firebase 配置**（`pc/setup_firebase.py` / `pc/setup_firebase.cmd`）
+  - 纯 Python 标准库 HTTP/SSE 服务，提供 Token 认证、零泄漏 HMAC 身份挑战（`/identity/challenge`）、健康检查、PC 置顶同步（`/pins`）、上下文占用、最近会话、PC 状态、通知、FCM 设备注册、配对码、插件/自动化管理与跨平台远程终端等接口。
+  - 默认主端口 `19876`、备用端口 `19877`（主端口被占用时自动顺延切换并写入 `pc/bridge-port.txt`）；可选 `--no-terminal` 关闭终端端点。
+- **Cloudflare + Cloud Run / FCM 双保险自动守护**（`pc/bridge_autostart.py` + `pc/relay_client.py` + `relay/`）
+  - **严格登录门控**：同时检查 Antigravity 进程与本机 `language_server` 登录状态；未启动或未登录时立即停止所有隧道，**绝不在后台反复重试**。
+  - **普通流量全走 Cloudflare**：正常情况下所有数据走免费不限时的 Cloudflare Tunnel（`cloudflared`），支持 Quick Tunnel 与 Named Tunnel。
+  - **FCM + Cloud Run 双通道投递**：每次登录或隧道就绪时，同时通过 FCM 推送和一次 ~50ms 的 Cloud Run `POST /_relay/endpoint` 上报最新网址（平时不建长连接，Cloud Run 缩容到 0，几乎零额度消耗）。
+  - **无缝兜底 + 自动回切**：若 Cloudflare 未连上或中途断开，PC 自动临时拉起 `pc/relay_client.py` 连到 Cloud Run 兜底透传，后台按指数退避（15s → 300s）重试 Cloudflare；一旦 Cloudflare 恢复即双通道下发新地址，等待 15s 平滑切换后自动关闭 Cloud Run WebSocket。
+  - **双平台开机自启**：`--install-startup` 在 Windows 写入无窗口 `.vbs` 启动项，在 Linux 优先注册 `systemd --user` 服务（回退 XDG `.desktop`）。
+- **一键自助 Firebase 配置**（`pc/setup_firebase.py` / `pc/setup_firebase.cmd` / `pc/setup_firebase.sh`）
   - 为每位使用者在自己的 Google 账号下创建专属 Firebase 项目与 Android 应用，生成脱敏客户端配置和最小权限 FCM 发送服务账号。
   - 使用隔离的本地 `gcloud` 配置目录；缺少 `gcloud` 时 Windows 可选择下载官方便携版到本地应用数据目录，凭据不进入仓库。
-- **自建 FCM 推送**（`pc/fcm_push.py`）
+- **自建 FCM 推送与在位检测**（`pc/fcm_push.py` / `pc/presence.py`）
   - 使用 Firebase HTTP v1 API 与本地服务账号发送 data-only 高优先级消息；不使用共享 Topic，按设备 Token 单播。
-  - `pc/presence.py` 判断电脑是否在使用中，动态选择响铃或静默通知渠道。
-- **远程终端会话**
-  - 在 PC 端以隐藏窗口子进程运行 PowerShell / CMD，支持输入、输出增量读取、SSE 流与空闲回收。
+  - `pc/presence.py` 支持 Windows（Win32 空闲/锁屏/全屏）与 Linux（`loginctl` 锁屏 + `xprintidle`/`gdbus` 空闲检测），动态选择响铃或静默通知渠道。
+- **跨平台远程终端会话**
+  - Windows 运行 PowerShell / CMD（隐藏窗口）；Linux 自动映射为 `bash`/`zsh`/`sh`（支持旧版客户端默认的 `powershell` 参数自动映射与整组进程树清理），支持输入、增量输出读取、SSE 流与空闲回收。
 - **宿主机保活检查**（`pc/keep_remote_alive.ps1`）
-  - 只读检查端口 50999、代理/受保护服务与 TUN 网卡；支持安全 `-Ensure` 拉起与心跳文件。
+  - Windows 只读检查端口 50999、代理/受保护服务与 TUN 网卡；支持安全 `-Ensure` 拉起与心跳文件。
 
 ---
 
 ## 2. 系统架构与网络连接实现
 
-### 2.1 总体拓扑
+### 2.1 总体拓扑（新版双保险网络联通架构）
 
 ```text
-┌───────────────────────────── Android 手机 ─────────────────────────────┐
-│  MainActivity + 原生外壳 (Conversations / Profile / Settings / ...)      │
-│    ├─ HeadlessWebView（无绘制引擎，仅运行官方页面 JS/WS/DOM 桥接）      │
-│    ├─ AndroidBridge / WebViewCompat agShellPort 双向消息桥               │
-│    ├─ PushService ← Firebase Cloud Messaging（可选，运行时配置）        │
-│    ├─ TerminalActivity ← SSE / HTTP 轮询 → PC Bridge                    │
-│    └─ BridgeClient（HTTPS 或私有内网 HTTP + X-Bridge-Token）           │
-└───────────────┬───────────────────────────────┬─────────────────────────┘
-                │ HTTPS（主链路：官方 Remote Control） │ HTTPS（桥接链路）或局域网
-                ▼                               ▼
-     antigravity.google.com            Cloudflare Tunnel（HTTPS）
-     （Google 云端中继 / OAuth）         https://<random>.trycloudflare.com
-                │                               │
-                ▼                               ▼
-     Windows 宿主机 Antigravity            127.0.0.1:8765 / 51002
-     agy remote-control                    pc/bridge_server.py（Token 鉴权）
-                │                               ├─ context / conversation
-                ▼                               ├─ terminal（SSE）
-     本地模型代理 127.0.0.1:50999              ├─ presence / status
-     自定义模型 API                             ├─ pair / fcm/register
-                                                 └─ notify / fcm_push.py
-                                                         │
-                                                         ▼
-                                              Firebase FCM HTTP v1
-                                                         │
-                                                         ▼
-                                                Android PushService
+┌────────────────────────────── Android 手机 ──────────────────────────────┐
+│  MainActivity + 原生外壳 (Conversations / Plugins / Automations / ...)   │
+│    ├─ HeadlessWebView（无绘制引擎，运行官方页面 JS/WS/DOM 桥接）          │
+│    ├─ BridgeAutoDiscovery（LAN → Cloudflare → Cloud Run 目录/兜底）       │
+│    ├─ PushService ← FCM 推送（零泄漏 HMAC /identity/challenge 核验）      │
+│    └─ BridgeClient（HTTPS 或私有内网 HTTP + X-Bridge-Token）              │
+└──────────┬─────────────────────────┬──────────────────────────┬──────────┘
+           │ 官方控制面 (HTTPS/WebRTC) │ 数据面主路 (LAN / CF)     │ 网址目录 & 临时兜底
+           ▼                         ▼                          ▼
+  antigravity.google.com   LAN (192.168.x.x:19876)   Google Cloud Run (relay/)
+  (登录/会话/模型/流式回复)  或 Cloudflare Tunnel       ├─ GET/POST /_relay/endpoint
+           │               https://*.trycloudflare    │  (50ms短请求, 0常驻WS, 省额度)
+           │                         │                └─ WSS /_relay/tunnel
+           │                         │                   (仅CF断开时临时接管)
+           ▼                         ▼                          │
+  Linux / Windows 宿主机    127.0.0.1:19876 (备19877) ◄─────────┘
+  Antigravity Desktop      pc/bridge_server.py + pc/bridge_autostart.py
+  (登录门控 GetUserStatus)  ├─ /pins /context /files /plugins /automations
+                           ├─ /terminal (PowerShell/CMD 或 bash/zsh/sh)
+                           └─ /notify → pc/fcm_push.py → Firebase FCM HTTP v1
 ```
 
-两条主链路互相独立、又能协同：
+四条通道协同工作、互为保险：
 
-1. **官方控制面链路**：手机 WebView ↔ `https://antigravity.google.com` ↔ Windows `agy remote-control` ↔ 本地模型代理 `127.0.0.1:50999`。用于登录、会话、流式消息与模型选择。
-2. **自有数据面链路**：手机 `BridgeClient` ↔ Cloudflare Tunnel / 局域网 ↔ `pc/bridge_server.py`。用于上下文占用、最近消息、远程终端、PC 状态、配对与 FCM 注册。
-3. **推送链路**：`pc/fcm_push.py` ↔ Firebase FCM HTTP v1 ↔ 手机 `PushService`。用于通知、隧道域名变更同步等。
+1. **官方控制面链路**：手机 WebView ↔ `https://antigravity.google.com` ↔ 宿主机 Antigravity。用于账号登录、会话收发、流式回复与模型选择（不依赖 PC Bridge）。
+2. **局域网直连（同 Wi-Fi 最优先）**：手机与电脑在同一局域网时，通过 UDP `45877` 发现 + `http://<LAN-IP>:19876`（备 `19877`）直连，延迟最低、零公网流量。
+3. **Cloudflare Tunnel 主链路（外网常规数据传输）**：手机在外网（4G/5G/异地 Wi-Fi）时，所有常规请求（终端、插件面板、文件预览、置顶同步等）全部走免费的 Cloudflare Tunnel，不消耗 Cloud Run 免费时长。
+4. **FCM + Cloud Run 双保险（网址投递 + 无缝兜底）**：
+   - **平时**：Cloudflare 就绪后，PC 同时发一次 FCM 推送 + 一次 ~50ms `POST /_relay/endpoint` 短请求到 Cloud Run。**不维持 Cloud Run WebSocket**，Cloud Run 自动缩容到 0，月度免费额度几乎不消耗。
+   - **故障切换**：若 Cloudflare 超过 12s 未连上或运行中断开，PC 自动拉起 `pc/relay_client.py` 临时连上 Cloud Run WebSocket 兜底，手机自动切过去不断线；后台按 `15s → 30s → 60s → 120s → 300s` 重试 Cloudflare，恢复并双通道下发新网址后等待 15s 自动断开 Cloud Run WebSocket。
+   - **严格登录门控**：Antigravity 未运行或未登录时，PC 立即停掉 `cloudflared` 与 `relay_client.py`，禁止后台空转重试。
 
 ### 2.2 Android 端网络连接实现
 
@@ -130,26 +132,25 @@
   - `FcmConfig` 获取设备 Token 并通过 `POST /fcm/register` 上报；`PushService` 接收 data-only 消息。
   - 收到 `event_type=bridge_url_update` 时校验新 URL 并自动更新本机桥接地址，实现 Cloudflare 临时隧道域名变化后的免手动切换。
 
-### 2.3 PC Bridge 与 Cloudflare Tunnel 实现
+### 2.3 PC Bridge、端口容错与双保险隧道实现
 
-#### 启动顺序（`pc/bridge_autostart.py`）
+#### 启动与状态机（`pc/bridge_autostart.py`）
 
-1. 每 6 秒检测 Antigravity 进程是否运行。
-2. 生成或读取随机桥接 Token（`pc/bridge-token.txt`，权限受保护且不提交）。
-3. 启动 `bridge_server.py --host 0.0.0.0 --port 8765 --token <token> --lan-auto-pair`。
-4. 查找并启动 `cloudflared`：
-   - **Quick Tunnel（默认）**：`cloudflared tunnel --protocol http2 --url http://127.0.0.1:8765 --no-autoupdate`，从 stderr 解析 `https://<random>.trycloudflare.com` 写入 `pc/bridge-tunnel-url.txt`。
-   - **Named Tunnel（永久域名）**：存在 `CLOUDFLARE_TUNNEL_TOKEN` / `pc/cloudflared-token.txt` 时使用 `cloudflared tunnel --protocol http2 run --token ...`，并读取 `pc/bridge-public-url.txt` 固定公网地址。
-5. 隧道 URL 变化时调用 `pc/fcm_push.py`，向所有已配对设备的 FCM Token 推送 `bridge_url_update`（不依赖共享 Topic）。
-6. Antigravity 退出后自动停止 Bridge 与 `cloudflared` 并清理 URL 文件。
+1. 每 2.5 秒检查 Antigravity 进程与本机 `language_server` 登录状态（`GetUserStatus`）。**未登录时直接停掉全部隧道，绝不反复重试**。
+2. 生成或读取随机桥接 Token（`pc/bridge-token.txt`，不提交仓库）。
+3. **主备端口自动选择**：优先检测 `19876`，被占用则自动切到备用端口 `19877`（继续冲突则顺延探测空闲端口），并将实际端口写入 `pc/bridge-port.txt`，启动 `bridge_server.py --host 0.0.0.0 --port <port> --token <token> --lan-auto-pair`。
+4. **主链路（Cloudflare）**：自动启动 `cloudflared`（支持 Quick Tunnel `https://*.trycloudflare.com` 与 Named Tunnel）；每 30 秒探活一次。
+5. **双通道投递**：Cloudflare 就绪后，同时通过 FCM（`bridge_url_update`）和 Cloud Run `POST /_relay/endpoint` 下发最新网址与时间戳。手机端收到后先用零泄漏 **HMAC-SHA256 `/identity/challenge`** 核验身份再切换，防止伪造或旧时间戳覆盖。
+6. **无缝兜底（Cloud Run `relay/`）**：仅当 `pc/relay-url.txt` 已配置且 Cloudflare 未就绪/断开时，才临时启动 `pc/relay_client.py` 接管流量；Cloudflare 恢复后双通道通知手机并等待 15 秒平滑切换，随后立即断开 Cloud Run WebSocket 以免消耗免费额度。
 
-辅助命令：
+辅助命令（Linux 用 `python3`，Windows 用 `python`）：
 
-```powershell
-python pc\bridge_autostart.py                  # 前台启动守护循环
-python pc\bridge_autostart.py --install-startup # 注册 Windows 登录无窗口启动项
-python pc\bridge_autostart.py --status          # 查看 tunnel 模式和当前 URL
-python pc\bridge_autostart.py --no-tunnel       # 只开局域网 Bridge，不开隧道
+```bash
+python3 pc/bridge_autostart.py                  # 前台启动双保险守护循环
+python3 pc/bridge_autostart.py --install-startup # 注册开机自启（Linux systemd --user / Windows Startup）
+python3 pc/bridge_autostart.py --status          # 查看登录门控、当前端口、隧道模式和 URL
+python3 pc/bridge_autostart.py --no-tunnel       # 只开局域网 Bridge，不开公网隧道
+python3 pc/open_pair_window.py                   # 打开 120 秒局域网自动配对窗口（首次配对必跑）
 ```
 
 #### 认证与安全
@@ -301,23 +302,55 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 adb shell am start -W -n com.antigravity.remoteapp/.MainActivity
 ```
 
-### 4.4 启动 PC Bridge 与隧道
+### 4.4 新版网络联通完整教程（Linux & Windows）
 
-```powershell
-# 开发/局域网直连（需显式提供 Token，或使用 --pair 生成配对码）
-python pc\bridge_server.py --host 0.0.0.0 --port 8765 --token "<long-random-token>" --lan-auto-pair
+#### 第一步：配置局域网与防火墙（同 Wi-Fi 即可用）
 
-# 自动守护（Antigravity 运行即启动 Bridge + cloudflared）
-python pc\bridge_autostart.py
+- **Linux（启用了 `ufw` 防火墙时必须放行）**：
+  ```bash
+  sudo ufw allow from 192.168.0.0/16 to any port 19876:19877 proto tcp
+  sudo ufw allow from 192.168.0.0/16 to any port 45877 proto udp
+  # 若同时使用 Tailscale（可选）
+  sudo ufw allow in on tailscale0 to any port 19876:19877 proto tcp
+  ```
+- **启动 PC Bridge 守护并首次配对**：
+  ```bash
+  # Linux（Windows 请将 python3 替换为 python）
+  python3 pc/bridge_autostart.py --install-startup   # 注册开机自启（可选）
+  python3 pc/bridge_autostart.py                     # 启动守护（自动选用 19876 或备选 19877）
+  python3 pc/open_pair_window.py                     # 新开终端运行：打开 120 秒局域网配对窗口
+  ```
+  在 120 秒内打开手机 App（同一 Wi-Fi），手机会自动发现 `http://<PC-LAN-IP>:19876` 并通过一次性配对码完成加密 Token 交换。
 
-# 注册 Windows 登录自启并查看状态
-python pc\bridge_autostart.py --install-startup
-python pc\bridge_autostart.py --status
-```
+#### 第二步：配置外网主通道（Cloudflare Tunnel）
 
-首次配置 FCM 时，先按第 2.4 节运行 `pc\setup_firebase.cmd`（或 `python pc\setup_firebase.py`），再启动 Bridge。
+安装 `cloudflared` 到系统 `PATH`（Linux 支持 `/usr/bin/cloudflared` 或 `~/.local/bin/cloudflared`，Windows 支持标准安装路径）：
+- **零配置 Quick Tunnel（默认）**：装好 `cloudflared` 后重启 `bridge_autostart.py` 即可自动生成 `https://*.trycloudflare.com` 并推送给手机。
+- **固定域名 Named Tunnel（可选）**：把隧道 Token 写入 `pc/cloudflared-token.txt`，把固定域名写入 `pc/bridge-public-url.txt`。
 
-手机端打开悬浮胶囊 →「PC 桥接与推送设置」→ 填入 `https://<trycloudflare-url>` 与对应 Token，或使用「扫码配对 PC 桥接」扫描一次性配对二维码。若使用永久命名隧道，可将固定域名写入 `pc/bridge-public-url.txt` 并配置 `CLOUDFLARE_TUNNEL_TOKEN` 或 `pc/cloudflared-token.txt`。
+#### 第三步：配置 Cloud Run 双保险中继（Google Cloud: Antigravity Apps，可选强烈推荐）
+
+1. 将仓库中的 `relay/` 目录部署到 **Google Cloud: Antigravity Apps / Cloud Run**（零外部依赖，仅需 Node.js 18+）：
+   ```bash
+   gcloud run deploy antigravity-remote-relay \
+     --source ./relay \
+     --region us-central1 \
+     --allow-unauthenticated \
+     --max-instances 1 \
+     --timeout 3600 \
+     --set-env-vars "RELAY_TOKEN=$(cat pc/bridge-token.txt)"
+   ```
+   浏览器打开 `https://<your-app>.cloud.run/_relay/status` 返回 `"configured": true` 即部署成功。
+2. 在 PC 端新建 `pc/relay-url.txt`，写入你的固定地址（例如 `https://<your-app>.cloud.run`）。
+3. 重启 `bridge_autostart.py` 后即可生效：
+   - 平时所有普通流量仍走 Cloudflare，Cloud Run 仅负责接收一次 50ms 网址上报（自动缩容到 0，省额度）；
+   - 一旦 Cloudflare 断开或未连上，自动无缝切到 Cloud Run 兜底，待 Cloudflare 恢复后自动切回。
+
+#### 第四步：配置 FCM 推送（可选，用于通知与网址双通道投递）
+
+- Windows：双击 `pc\setup_firebase.cmd` 或运行 `python pc\setup_firebase.py`
+- Linux：运行 `./pc/setup_firebase.sh` 或 `python3 pc/setup_firebase.py`
+- 完成后重启 `bridge_autostart.py`，已配对手机会自动拉取脱敏客户端配置并注册设备 Token。
 
 ### 4.5 本地代理与模型链路
 

@@ -55,6 +55,8 @@ object AppPrefs {
     private fun accountBridgeTokenEncKey(accountId: String): String = "acct_${accountId}_bridge_token_enc"
     private const val KEY_BRIDGE_LAN_URL = "bridge_lan_url"
     private const val KEY_BRIDGE_TUNNEL_URL = "bridge_tunnel_url"
+    private const val KEY_BRIDGE_RELAY_URL = "bridge_relay_url"
+    private const val KEY_BRIDGE_URL_UPDATED_AT = "bridge_url_updated_at"
 
     fun bridgeLanUrl(context: Context): String =
         get(context).getString(KEY_BRIDGE_LAN_URL, "").orEmpty().trim()
@@ -68,6 +70,22 @@ object AppPrefs {
 
     fun saveBridgeTunnelUrl(context: Context, url: String) {
         get(context).edit().putString(KEY_BRIDGE_TUNNEL_URL, url.trim().trimEnd('/')).apply()
+    }
+
+    fun bridgeRelayUrl(context: Context): String =
+        get(context).getString(KEY_BRIDGE_RELAY_URL, "").orEmpty().trim()
+
+    fun saveBridgeRelayUrl(context: Context, url: String) {
+        get(context).edit().putString(KEY_BRIDGE_RELAY_URL, url.trim().trimEnd('/')).apply()
+    }
+
+    fun bridgeUrlUpdatedAt(context: Context): Long =
+        get(context).getLong(KEY_BRIDGE_URL_UPDATED_AT, 0L)
+
+    fun saveBridgeUrlUpdatedAt(context: Context, tsSeconds: Long) {
+        if (tsSeconds > 0L) {
+            get(context).edit().putLong(KEY_BRIDGE_URL_UPDATED_AT, tsSeconds).apply()
+        }
     }
 
     fun bridgeUrl(context: Context, accountId: String = AccountRegistry.activeAccountId(context)): String {

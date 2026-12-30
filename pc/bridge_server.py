@@ -48,6 +48,8 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -565,6 +567,23 @@ def find_conversation_id_by_title(title: str) -> str:
 
 # ---- Terminal session manager ----------------------------------------------
 
+def _resolve_posix_shell(requested: str) -> tuple[str, list[str]]:
+    req = (requested or "").strip().lower()
+    if req in ("bash", "zsh", "sh"):
+        found = shutil.which(req)
+        if found:
+            return req, [found]
+    env_shell = os.environ.get("SHELL", "").strip()
+    if env_shell and os.path.isfile(env_shell) and os.access(env_shell, os.X_OK):
+        name = Path(env_shell).name.lower()
+        if name in ("bash", "zsh", "sh"):
+            return name, [env_shell]
+    bash_bin = shutil.which("bash")
+    if bash_bin:
+        return "bash", [bash_bin]
+    return "sh", ["/bin/sh"]
+
+
 class TerminalSession:
     def __init__(self, session_id: str, shell: str, cwd: str):
         self.id = session_id
@@ -587,6 +606,9 @@ class TerminalSession:
             self._spawn_locked()
 
     def _args(self) -> list[str]:
+        if os.name != "nt":
+            _, argv = _resolve_posix_shell(self.shell)
+            return argv
         if self.shell == "cmd":
             return ["cmd.exe", "/Q", "/K", "chcp 65001>nul"]
         return [
@@ -600,21 +622,24 @@ class TerminalSession:
         env["PYTHONUTF8"] = "1"
         env["TERM"] = "dumb"
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        proc = subprocess.Popen(
-            self._args(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            bufsize=0,
-            cwd=self.cwd,
-            env=env,
-            creationflags=creationflags,
-        )
+        popen_kwargs: dict = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "bufsize": 0,
+            "cwd": self.cwd,
+            "env": env,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = creationflags
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(self._args(), **popen_kwargs)
         self.proc = proc
         self.running = True
         self.exit_code = None
         self._reader_active = True
-        if self.shell == "powershell":
+        if os.name == "nt" and self.shell == "powershell":
             try:
                 proc.stdin.write(
                     "[Console]::OutputEncoding=[Console]::InputEncoding="
@@ -709,9 +734,12 @@ class TerminalSession:
                     pass
         else:
             try:
-                proc.kill()
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         try:
             proc.wait(timeout=2)
         except Exception:
@@ -822,14 +850,24 @@ class TerminalManager:
                 sess.close()
             audit("terminal_timeout", session_id=sid)
 
-    def create(self, shell: str = "powershell", cwd: str = "", peer: str = "") -> TerminalSession:
-        normalized = (shell or "powershell").strip().lower()
-        if normalized in ("pwsh", "ps", "powershell.exe"):
-            normalized = "powershell"
-        if normalized in ("cmd.exe", "command"):
-            normalized = "cmd"
-        if normalized not in ("powershell", "cmd"):
-            raise ApiError(400, "unsupported_shell")
+    def create(self, shell: str = "", cwd: str = "", peer: str = "") -> TerminalSession:
+        if os.name == "nt":
+            normalized = (shell or "powershell").strip().lower()
+            if normalized in ("pwsh", "ps", "powershell.exe"):
+                normalized = "powershell"
+            if normalized in ("cmd.exe", "command"):
+                normalized = "cmd"
+            if normalized not in ("powershell", "cmd"):
+                raise ApiError(400, "unsupported_shell")
+        else:
+            req = (shell or "default").strip().lower()
+            if req in ("pwsh", "ps", "powershell.exe"):
+                req = "powershell"
+            elif req in ("cmd.exe", "command"):
+                req = "cmd"
+            if req not in ("default", "bash", "zsh", "sh", "powershell", "cmd"):
+                raise ApiError(400, "unsupported_shell")
+            normalized, _ = _resolve_posix_shell(req)
         workdir = (cwd or "").strip()
         if not workdir:
             workdir = str(Path.home())
@@ -1500,10 +1538,11 @@ def _detect_antigravity_processes() -> dict:
             return dict(cached)
     raw_names = os.environ.get(
         "AG_PROCESS_NAMES",
-        "antigravity.exe,antigravity,agy.exe,agy,antigravity-ide.exe",
+        "antigravity.exe,antigravity,antigravity-app,agy.exe,agy,antigravity-ide.exe",
     )
     names = {part.strip().lower() for part in raw_names.split(",") if part.strip()}
-    names |= {name + ".exe" for name in list(names) if not name.endswith(".exe")}
+    if os.name == "nt":
+        names |= {name + ".exe" for name in list(names) if not name.endswith(".exe")}
     value: dict
     try:
         import psutil
@@ -1517,11 +1556,57 @@ def _detect_antigravity_processes() -> dict:
                 count += 1
         value = {"process_running": count > 0, "process_count": count}
     except Exception:
-        value = {"process_running": None, "process_count": None}
+        if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+            count = 0
+            try:
+                for entry in os.scandir("/proc"):
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        comm = Path(entry.path, "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                    except OSError:
+                        continue
+                    if comm and comm in names:
+                        count += 1
+                value = {"process_running": count > 0, "process_count": count}
+            except Exception:
+                value = {"process_running": None, "process_count": None}
+        else:
+            value = {"process_running": None, "process_count": None}
     with _ag_proc_lock:
         _ag_proc_cache["at"] = now
         _ag_proc_cache["value"] = value
     return dict(value)
+
+
+def _read_pc_pinned_order() -> list[str]:
+    """Read official Antigravity Desktop pinned conversation UUIDs (Linux, Windows, macOS)."""
+    candidates: list[Path] = []
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            candidates.append(Path(appdata) / "Antigravity" / "app_storage.json")
+    elif sys.platform == "darwin":
+        candidates.append(Path.home() / "Library" / "Application Support" / "Antigravity" / "app_storage.json")
+    else:
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg_cfg:
+            candidates.append(Path(xdg_cfg) / "Antigravity" / "app_storage.json")
+        candidates.append(Path.home() / ".config" / "Antigravity" / "app_storage.json")
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            raw = data.get("pinned_conversations_order")
+            if isinstance(raw, str):
+                raw = json.loads(raw)
+            if isinstance(raw, list):
+                out = [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
+                return out
+        except Exception:
+            continue
+    return []
 
 
 def _status_payload() -> dict:
@@ -2667,10 +2752,40 @@ def _win_process_snapshot():
         return [], set()
 
 
+def _posix_process_snapshot():
+    items: list[dict] = []
+    if not os.path.isdir("/proc"):
+        return items, set()
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                raw_cmd = Path(entry.path, "cmdline").read_bytes()
+                cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
+                stat_txt = Path(entry.path, "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_txt.rfind(")")
+                ppid = 0
+                if rparen != -1:
+                    fields = stat_txt[rparen + 2:].split()
+                    if len(fields) >= 2:
+                        ppid = int(fields[1])
+                items.append({"ProcessId": pid, "ParentProcessId": ppid, "CommandLine": cmdline})
+            except Exception:
+                continue
+    except Exception:
+        return [], set()
+    return items, set()
+
+
 def _stop_subagent(cid: str) -> tuple[bool, bool]:
-    if os.name != "nt":
+    if os.name == "nt":
+        processes, extra_protected = _win_process_snapshot()
+    elif sys.platform.startswith("linux"):
+        processes, extra_protected = _posix_process_snapshot()
+    else:
         return False, False
-    processes, extra_protected = _win_process_snapshot()
     protected = {os.getpid(), os.getppid()} | extra_protected
     by_pid: dict[int, dict] = {}
     for item in processes:
@@ -2706,11 +2821,15 @@ def _stop_subagent(cid: str) -> tuple[bool, bool]:
     stopped = False
     for pid in candidates:
         try:
-            result = subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True, timeout=15,
-            )
-            if result.returncode == 0:
+            if os.name == "nt":
+                result = subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True, timeout=15,
+                )
+                if result.returncode == 0:
+                    stopped = True
+            else:
+                os.kill(pid, signal.SIGTERM)
                 stopped = True
         except Exception:
             continue
@@ -3184,6 +3303,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self._send_json(200, _status_payload())
                 return
 
+            if path == "/pins" and method == "GET":
+                self._send_json(200, {"ok": True, "pinned": _read_pc_pinned_order()})
+                return
+
             if path == "/fcm/register" and method == "POST":
                 self._handle_fcm_register(peer)
                 return
@@ -3314,7 +3437,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     tunnel_url = candidate
         except Exception:
             pass
+        relay_url = os.environ.get("AG_RELAY_URL", "").strip().rstrip("/")
+        if not relay_url:
+            relay_file = SCRIPT_DIR / "relay-url.txt"
+            try:
+                if relay_file.is_file():
+                    cand = relay_file.read_text(encoding="utf-8", errors="ignore").strip().rstrip("/")
+                    if cand.startswith("https://"):
+                        relay_url = cand
+            except Exception:
+                pass
         response["tunnel_url"] = tunnel_url
+        response["relay_url"] = relay_url
         self._send_json(200, response)
 
     def _handle_pair_exchange(self, peer: str) -> None:
@@ -3834,10 +3968,19 @@ def _start_lan_discovery_responder(http_port: int, lan_auto_pair: bool = False) 
                         tunnel_url = tf.read_text(encoding="utf-8", errors="ignore").strip()
                 except Exception:
                     pass
+                relay_url = os.environ.get("AG_RELAY_URL", "").strip().rstrip("/")
+                if not relay_url:
+                    try:
+                        rf = SCRIPT_DIR / "relay-url.txt"
+                        if rf.is_file():
+                            relay_url = rf.read_text(encoding="utf-8", errors="ignore").strip().rstrip("/")
+                    except Exception:
+                        pass
                 payload: dict = {
                     "type": "ag_bridge_announce",
                     "url": f"http://{lan_ip}:{http_port}",
                     "tunnel_url": tunnel_url,
+                    "relay_url": relay_url,
                     "host": hostname,
                     "version": VERSION,
                 }
@@ -3863,10 +4006,19 @@ def _start_lan_discovery_responder(http_port: int, lan_auto_pair: bool = False) 
                         tunnel_url = tf.read_text(encoding="utf-8", errors="ignore").strip()
                 except Exception:
                     pass
+                relay_url = os.environ.get("AG_RELAY_URL", "").strip().rstrip("/")
+                if not relay_url:
+                    try:
+                        rf = SCRIPT_DIR / "relay-url.txt"
+                        if rf.is_file():
+                            relay_url = rf.read_text(encoding="utf-8", errors="ignore").strip().rstrip("/")
+                    except Exception:
+                        pass
                 payload: dict = {
                     "type": "ag_bridge_announce",
                     "url": f"http://{lan_ip}:{http_port}",
                     "tunnel_url": tunnel_url,
+                    "relay_url": relay_url,
                     "host": hostname,
                     "version": VERSION,
                 }

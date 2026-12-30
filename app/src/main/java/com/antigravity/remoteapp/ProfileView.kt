@@ -407,7 +407,7 @@ class ProfileView(context: Context) : LinearLayout(context) {
 
     /** Vertical card listing multi-profile accounts above the upgrade row; tap to switch instantly, long-press to remove. */
     fun refreshAccountList() {
-        val slots = AccountRegistry.list(context)
+        val slots = AccountRegistry.list(context).filter { it.isSignedIn() }
         val activeId = AccountRegistry.activeAccountId(context)
         val hotIds = WebViewHolder.activeHotIds()
         val card = accountCard ?: LinearLayout(context).apply {
@@ -555,12 +555,14 @@ class ProfileView(context: Context) : LinearLayout(context) {
             }
             card.addView(row)
         }
-        card.addView(View(context).apply {
-            setBackgroundColor(palette.divider)
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.shellDp(1).coerceAtLeast(1)).apply {
-                marginStart = context.shellDp(16); marginEnd = context.shellDp(16)
-            }
-        })
+        if (slots.isNotEmpty()) {
+            card.addView(View(context).apply {
+                setBackgroundColor(palette.divider)
+                layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.shellDp(1).coerceAtLeast(1)).apply {
+                    marginStart = context.shellDp(16); marginEnd = context.shellDp(16)
+                }
+            })
+        }
         (addAccountRow.parent as? ViewGroup)?.removeView(addAccountRow)
         card.addView(addAccountRow)
         if (card.parent !== rowsContainer) {

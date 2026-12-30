@@ -128,6 +128,7 @@ pc/keep_remote_alive.ps1
 pc/make_fcm_config.py
 pc/presence.py
 pc/setup_firebase.cmd
+pc/setup_firebase.sh
 pc/setup_firebase.py
 templates/fcm-config.template.json
 templates/fcm-service-account.template.json
@@ -225,3 +226,8 @@ pc/automations_store.py
 pc/plugins_store.py
 pc/powertools_dashboard.html
 pc/powertools_dashboard.mjs
+pc/relay_client.py
+relay/Dockerfile
+relay/README.md
+relay/package.json
+relay/server.mjs

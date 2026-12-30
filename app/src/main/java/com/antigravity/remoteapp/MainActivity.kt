@@ -487,6 +487,20 @@ class MainActivity : AppCompatActivity() {
         uiHandler.postDelayed({ updateConversationsConnectionBanner() }, 4_000L)
     }
 
+    private var lastPcPinsFetchAt = 0L
+
+    private fun refreshPcPinnedConversations(force: Boolean = false) {
+        if (!BridgeClient.isConfigured(this)) return
+        val now = SystemClock.uptimeMillis()
+        if (!force && now - lastPcPinsFetchAt < 15_000L) return
+        lastPcPinsFetchAt = now
+        BridgeClient.requestPinnedConversations(this) { ids ->
+            if (ids != null && ::conversationsView.isInitialized) {
+                conversationsView.setPcPinnedOrder(ids)
+            }
+        }
+    }
+
     private fun onConversationsSynced() {
         conversationsSyncedSinceArm = true
         conversationsStalled = false
@@ -1060,6 +1074,7 @@ class MainActivity : AppCompatActivity() {
             conversationsView.setConversationsJson(ShellCache.conversationsJsonMerged(this))
             conversationsView.setLoading(false)
             onConversationsSynced()
+            refreshPcPinnedConversations()
             // List syncs arrive often; preloading reads cache files, so throttle it.
             val now = SystemClock.uptimeMillis()
             if (now - lastConversationPreloadAt > 30_000L) {
@@ -1667,6 +1682,7 @@ class MainActivity : AppCompatActivity() {
 
         conversationsView.setConversationsJson(ShellCache.conversationsJsonMerged(this))
         conversationsView.setLoading(true)
+        refreshPcPinnedConversations(force = true)
         val cachedProfile = resolveProfileJson(ShellCache.profileJson(this))
         if (cachedProfile != ShellCache.profileJson(this)) ShellCache.saveProfile(this, cachedProfile)
         profileView.applyProfileJson(cachedProfile)
@@ -1678,7 +1694,12 @@ class MainActivity : AppCompatActivity() {
         handleDeepLink(intent)
         val isColdStart = savedInstanceState == null && !coldStartNewChatDone
         coldStartNewChatDone = true
-        if (initialDeepLink == null && !pendingOpenTerminal) {
+        val hasSignedInAccount = AccountRegistry.activeSlot(this).isSignedIn() ||
+            runCatching { JSONObject(cachedProfile).optBoolean("signedIn", false) }.getOrDefault(false)
+        if (!hasSignedInAccount) {
+            showConversationsScreen()
+            openSignInFlow()
+        } else if (initialDeepLink == null && !pendingOpenTerminal) {
             showConversationsScreen()
             if (isColdStart) {
                 openNewChatCard(coldStart = true)
@@ -5504,6 +5525,20 @@ class MainActivity : AppCompatActivity() {
         settingsFallbackRunnable = null
     }
 
+    private val initialSignInPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val pickedEmail = if (result.resultCode == android.app.Activity.RESULT_OK) {
+                result.data?.getStringExtra(android.accounts.AccountManager.KEY_ACCOUNT_NAME)?.trim().orEmpty()
+            } else ""
+            val loginUrl = if (pickedEmail.isNotEmpty()) {
+                "https://accounts.google.com/ServiceLogin?hl=en&Email=" + Uri.encode(pickedEmail) +
+                    "&continue=https%3A%2F%2Fantigravity.google.com%2F"
+            } else {
+                "https://accounts.google.com/ServiceLogin?hl=en&continue=https%3A%2F%2Fantigravity.google.com%2F"
+            }
+            openDeepLinkCard(loginUrl)
+        }
+
     private val accountPickerLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val pickedEmail = if (result.resultCode == android.app.Activity.RESULT_OK) {
@@ -5612,7 +5647,11 @@ class MainActivity : AppCompatActivity() {
                     WebViewHolder.init(appCtx)
                     WebViewHolder.attachToActivity(this, webContainer)
                     WebViewHolder.loadUrl(KeepAliveService.START_URL)
-                    openNewChatCard()
+                    if (AccountRegistry.activeSlot(this).isSignedIn()) {
+                        openNewChatCard()
+                    } else {
+                        openSignInFlow()
+                    }
                 }
             }
             try {
@@ -5628,7 +5667,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openSignInFlow() {
-        openDeepLinkCard("https://accounts.google.com/ServiceLogin?hl=en&continue=https%3A%2F%2Fantigravity.google.com%2F")
+        try {
+            val intent = android.accounts.AccountManager.newChooseAccountIntent(
+                null,
+                null,
+                arrayOf("com.google"),
+                null,
+                null,
+                null,
+                null
+            )
+            initialSignInPickerLauncher.launch(intent)
+        } catch (_: Exception) {
+            openDeepLinkCard("https://accounts.google.com/ServiceLogin?hl=en&continue=https%3A%2F%2Fantigravity.google.com%2F")
+        }
     }
 
     private fun handleUpgrade() {
