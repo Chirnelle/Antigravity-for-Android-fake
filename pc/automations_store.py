@@ -47,27 +47,31 @@ def _write_state(state: dict[str, Any]) -> None:
         tmp.replace(STATE_FILE)
 
 
-def _call_ls_rpc(method: str, payload: dict[str, Any] | None = None, timeout: float = 0.4) -> dict[str, Any] | None:
+def _call_ls_rpc(method: str, payload: dict[str, Any] | None = None, timeout: float = 0.6) -> dict[str, Any] | None:
     if method == "GetSidecars":
         now = time.monotonic()
-        if now - _LS_CACHE["at"] < 5.0:
+        if now - _LS_CACHE["at"] < 5.0 and _LS_CACHE["data"] is not None:
             return _LS_CACHE["data"]
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "localhost:5387").strip() or "localhost:5387"
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    url = f"http://{addr}/exa.language_server_pb.LanguageServerService/{method}"
-    headers = {"Content-Type": "application/json"}
-    if csrf:
-        headers["x-codeium-csrf-token"] = csrf
-    body = json.dumps(payload or {}).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    res = None
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                res = json.loads(resp.read().decode("utf-8") or "{}")
+        import plugins_store
+        res = plugins_store._call_ls_rpc(method, payload, timeout=timeout)
     except Exception:
+        addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "localhost:5387").strip() or "localhost:5387"
+        csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        url = f"http://{addr}/exa.language_server_pb.LanguageServerService/{method}"
+        headers = {"Content-Type": "application/json"}
+        if csrf:
+            headers["x-codeium-csrf-token"] = csrf
+        body = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         res = None
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    res = json.loads(resp.read().decode("utf-8") or "{}")
+        except Exception:
+            res = None
     if method == "GetSidecars":
         _LS_CACHE["at"] = time.monotonic()
         _LS_CACHE["data"] = res

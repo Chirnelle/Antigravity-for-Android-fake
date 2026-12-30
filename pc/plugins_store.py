@@ -40,20 +40,39 @@ ASSET_MIME = {
 }
 
 
-def _discover_ls_endpoint() -> tuple[str, str]:
+def _probe_ls_candidate(opener: urllib.request.OpenerDirector, addr: str, csrf: str) -> bool:
+    if not addr:
+        return False
+    req = urllib.request.Request(
+        f"http://{addr}/exa.language_server_pb.LanguageServerService/GetSidecars",
+        data=b"{}",
+        headers={"Content-Type": "application/json", **({"x-codeium-csrf-token": csrf} if csrf else {})},
+        method="POST",
+    )
+    try:
+        with opener.open(req, timeout=0.5) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _discover_ls_endpoint(force: bool = False) -> tuple[str, str]:
+    now = time.monotonic()
+    if not force and now - _LS_ENDPOINT_CACHE["at"] < 20.0 and _LS_ENDPOINT_CACHE["addr"]:
+        return _LS_ENDPOINT_CACHE["addr"], _LS_ENDPOINT_CACHE["csrf"]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     env_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    if env_addr and env_csrf:
+    if env_addr and env_csrf and _probe_ls_candidate(opener, env_addr, env_csrf):
+        _LS_ENDPOINT_CACHE["at"] = now
+        _LS_ENDPOINT_CACHE["addr"] = env_addr
+        _LS_ENDPOINT_CACHE["csrf"] = env_csrf
         return env_addr, env_csrf
-    now = time.monotonic()
-    if now - _LS_ENDPOINT_CACHE["at"] < 20.0 and _LS_ENDPOINT_CACHE["addr"]:
-        return _LS_ENDPOINT_CACHE["addr"], _LS_ENDPOINT_CACHE["csrf"]
     addr, csrf = env_addr or "localhost:5387", env_csrf
     daemon_dir = GEMINI_HOME / "antigravity" / "daemon"
     if daemon_dir.is_dir():
         try:
-            hubs = sorted(daemon_dir.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            hubs = sorted(daemon_dir.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:12]
             for hf in hubs:
                 try:
                     info = json.loads(hf.read_text(encoding="utf-8"))
@@ -62,16 +81,9 @@ def _discover_ls_endpoint() -> tuple[str, str]:
                     if not port or not tok:
                         continue
                     cand_addr = f"127.0.0.1:{int(port)}"
-                    req = urllib.request.Request(
-                        f"http://{cand_addr}/exa.language_server_pb.LanguageServerService/GetSidecars",
-                        data=b"{}",
-                        headers={"Content-Type": "application/json", "x-codeium-csrf-token": tok},
-                        method="POST",
-                    )
-                    with opener.open(req, timeout=0.5) as r:
-                        if r.status == 200:
-                            addr, csrf = cand_addr, tok
-                            break
+                    if _probe_ls_candidate(opener, cand_addr, tok):
+                        addr, csrf = cand_addr, tok
+                        break
                 except Exception:
                     continue
         except Exception:
@@ -88,21 +100,24 @@ def _call_ls_rpc(method: str, payload: dict[str, Any] | None = None, timeout: fl
         now = time.monotonic()
         if now - cache["at"] < 5.0 and cache["data"] is not None:
             return cache["data"]
-    addr, csrf = _discover_ls_endpoint()
-    url = f"http://{addr}/exa.language_server_pb.LanguageServerService/{method}"
-    headers = {"Content-Type": "application/json"}
-    if csrf:
-        headers["x-codeium-csrf-token"] = csrf
     body = json.dumps(payload or {}).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     res = None
-    try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                res = json.loads(resp.read().decode("utf-8") or "{}")
-    except Exception:
-        res = None
+    for attempt in range(2):
+        addr, csrf = _discover_ls_endpoint(force=(attempt > 0))
+        url = f"http://{addr}/exa.language_server_pb.LanguageServerService/{method}"
+        headers = {"Content-Type": "application/json"}
+        if csrf:
+            headers["x-codeium-csrf-token"] = csrf
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    res = json.loads(resp.read().decode("utf-8") or "{}")
+                    break
+        except Exception:
+            res = None
+            _LS_ENDPOINT_CACHE["at"] = 0.0
     if cache is not None:
         cache["at"] = time.monotonic()
         cache["data"] = res

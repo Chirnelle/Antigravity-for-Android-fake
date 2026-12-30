@@ -721,6 +721,10 @@ def main() -> int:
     if args.status:
         return print_status()
 
+    # Never pin a long-running watcher to a single Antigravity session's ephemeral LS port/token.
+    for stale_key in ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"):
+        os.environ.pop(stale_key, None)
+
     ensure_token()
     PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
     active_port = _select_bridge_port(args.port, args.backup_port, ensure_token())
@@ -731,8 +735,13 @@ def main() -> int:
     bridge_started_mtime = 0.0
     health_fail_streak = 0
     bridge_started_at = 0.0
+    not_ready_streak = 0
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-    popen_extra: dict = {"creationflags": creation_flags} if sys.platform == "win32" else {"start_new_session": True}
+    popen_extra: dict = (
+        {"creationflags": creation_flags, "close_fds": True}
+        if sys.platform == "win32"
+        else {"start_new_session": True, "close_fds": True}
+    )
     cloudflared_bin = "" if args.no_tunnel else _find_cloudflared()
 
     # Dual-insurance state (Cloudflare primary + Cloud Run fallback/directory)
@@ -777,6 +786,7 @@ def main() -> int:
             relay_url = "" if args.no_tunnel else _read_relay_url()
 
             if ag_ready:
+                not_ready_streak = 0
                 was_active = True
                 cur_mtime = _scripts_mtime()
                 if bridge_alive and cur_mtime > bridge_started_mtime + 0.5:
@@ -959,6 +969,12 @@ def main() -> int:
                         relay_proc = None
                         relay_stop_after = 0.0
             else:
+                # Require 3 consecutive misses (~7.5s) while running to ride out brief Antigravity restarts
+                # without killing the bridge; if Antigravity process itself exited, stop immediately.
+                not_ready_streak += 1
+                if inst and was_active and not_ready_streak < 3:
+                    time.sleep(POLL_SECONDS)
+                    continue
                 # Antigravity is NOT running or NOT logged in: stop everything, zero background retries.
                 last_instance = ""
                 relay_stop_after = 0.0
