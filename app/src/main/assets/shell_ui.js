@@ -1398,6 +1398,36 @@
       return false;
     }
 
+    function isAnimInfiniteAndRunning(anim) {
+      try {
+        if (!anim || anim.playState !== 'running') return false;
+        var timing = anim.effect && typeof anim.effect.getTiming === 'function' ? anim.effect.getTiming() : null;
+        if (!timing) return false;
+        return timing.iterations === Infinity;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function isActivelyAnimating(el) {
+      try {
+        if (!el) return false;
+        if (typeof el.getAnimations === 'function') {
+          var anims = el.getAnimations({ subtree: true });
+          for (var i = 0; i < anims.length; i++) {
+            if (isAnimInfiniteAndRunning(anims[i])) return true;
+          }
+        }
+        var cs = window.getComputedStyle(el);
+        if (cs && cs.animationName && cs.animationName !== 'none' &&
+            cs.animationPlayState === 'running' &&
+            cs.animationIterationCount === 'infinite') {
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
     function detectRowRunning(row) {
       try {
         if (!row) return false;
@@ -1411,7 +1441,7 @@
           var sv = (row.getAttribute(stateAttrs[s]) || '').toLowerCase();
           if (sv === 'true' || sv === '1' || /(?:^|[\s_-])(running|streaming|working|generating|thinking|in[_-]?progress|busy)(?:$|[\s_-])/.test(sv)) return true;
         }
-        var explicitSel = '[data-testid*="running" i], [data-testid*="spinner" i], [data-testid*="generating" i], [data-testid*="streaming" i], [data-testid*="typing" i], [data-testid*="activity" i], [data-testid*="progress" i], [data-testid*="loading" i], [role="progressbar"], [data-status*="running" i], [data-state*="running" i], [data-running="true"], [aria-busy="true"]';
+        var explicitSel = '[data-testid*="running" i], [data-testid*="spinner" i], [data-testid*="generating" i], [data-testid*="streaming" i], [data-testid*="typing" i], [data-testid*="progress" i], [data-testid*="loading" i], [role="progressbar"], [data-status*="running" i], [data-state*="running" i], [data-running="true"], [aria-busy="true"]';
         var explicit = row.querySelector(explicitSel);
         if (explicit) {
           try { if (visible(explicit)) return true; } catch (e) { return true; }
@@ -1434,29 +1464,19 @@
           if (isBlueUnreadIndicatorLike(el)) continue;
           if (el.tagName && el.tagName.toLowerCase() === 'svg') {
             if (el.querySelector('animate, animateTransform, animateMotion')) return true;
-            var circles = el.querySelectorAll('circle');
-            if (circles.length === 4) {
-              var allTiny = true;
-              for (var c = 0; c < circles.length; c++) {
-                var cr = circles[c].getBoundingClientRect();
-                if (!cr || cr.width < 1 || cr.width > 8 || cr.height < 1 || cr.height > 8) { allTiny = false; break; }
-              }
-              if (allTiny) return true;
-            }
-            try {
-              var svgAnims = (typeof el.getAnimations === 'function') ? el.getAnimations({ subtree: true }) : [];
-              if (svgAnims && svgAnims.length) return true;
-            } catch (e) {}
+            if (isActivelyAnimating(el)) return true;
             continue;
           }
-          return true;
+          // Non-SVG class matches must actually be playing an infinite animation, not static UI classes.
+          if (isActivelyAnimating(el)) return true;
         }
-        // Web Animations API catches hashed CSS-module / keyframe animations on any small row child.
+        // Web Animations API catches hashed CSS-module / keyframe animations ONLY when actively looping.
         try {
           if (typeof row.getAnimations === 'function') {
             var anims = row.getAnimations({ subtree: true });
             for (var ai = 0; ai < anims.length; ai++) {
               var anim = anims[ai];
+              if (!isAnimInfiniteAndRunning(anim)) continue;
               var target = anim && anim.effect && anim.effect.target;
               if (!target || target.nodeType !== 1) continue;
               if (target.closest && target.closest('button, [data-testid="conversation-kebab"]')) continue;
@@ -1467,7 +1487,7 @@
             }
           }
         } catch (e) {}
-        // CSS 2x2 dot-grid fallback (four tiny children inside a compact container).
+        // CSS 2x2 dot-grid fallback: require it to actually be animating.
         var gridNodes = row.querySelectorAll('span, div');
         for (var g = 0; g < gridNodes.length && g < 80; g++) {
           var grp = gridNodes[g];
@@ -1483,7 +1503,7 @@
             var dr = dot.getBoundingClientRect();
             if (dr && dr.width >= 1.5 && dr.width <= 8 && dr.height >= 1.5 && dr.height <= 8) tinyDots++;
           }
-          if (tinyDots === 4) return true;
+          if (tinyDots === 4 && isActivelyAnimating(grp)) return true;
         }
       } catch (e) {}
       return false;
@@ -1601,6 +1621,7 @@
           items.push({ id: lid, title: lp.title, preview: lp.preview, url: lurl, pinned: lPinned, unread: lUnread, running: lRunning, updatedAt: lUpdatedAt, timeText: lp.timeText });
         }
       }
+      trackConversationListNotifications(items);
       var livePinnedIds = {};
       var hasLivePinned = false;
       for (var k = 0; k < items.length; k++) {
@@ -4616,6 +4637,33 @@
           var loose = document.querySelectorAll('[data-testid="input-attachment"]');
           for (var j = 0; j < loose.length; j++) if (loose[j] && loose[j].tagName !== 'INPUT') n++;
         }
+        if (!n && comp) {
+          // REQ-017: Lexical-style composers render previews as <img src="blob:..."> thumbnails
+          // and a remove button, without ever using data-testid="input-attachment".
+          var imgCount = 0;
+          try {
+            var imgs = comp.querySelectorAll('img[src^="blob:"], img[src^="data:image/"]');
+            for (var k = 0; k < imgs.length; k++) {
+              var im = imgs[k];
+              if (!im) continue;
+              var w = Number(im.naturalWidth || im.width || 0);
+              var h = Number(im.naturalHeight || im.height || 0);
+              if (!w || !h) {
+                try {
+                  var rc = im.getBoundingClientRect ? im.getBoundingClientRect() : null;
+                  if (rc) { w = w || Math.round(rc.width); h = h || Math.round(rc.height); }
+                } catch (e0) {}
+              }
+              if (w && h && w <= 16 && h <= 16) continue;
+              imgCount++;
+            }
+          } catch (e1) {}
+          var btnCount = 0;
+          try {
+            btnCount = comp.querySelectorAll('[data-testid="input-attachment-remove"], [aria-label*="Remove attachment" i], [aria-label*="Remove image" i], [aria-label*="Remove file" i]').length;
+          } catch (e2) {}
+          n = Math.max(imgCount, btnCount);
+        }
         return n;
       } catch (e) { return 0; }
     }
@@ -5281,8 +5329,52 @@ function attachPickedFile(msg) {
     sendPort(res);
     emitActionAck({ requestId: id, action: 'attachFile', ok: !!ok, reason: normText(reason || ''), count: n });
   }
+  // ---- REQ-017 paste/drop fallbacks (ES5-safe, used when no input[type=file] exists) ----
+  function findPasteTarget(c) {
+    try {
+      var cc = c || comp;
+      return (cc && cc.querySelector('[contenteditable="true"], [role="textbox"], textarea')) ||
+        document.querySelector('[data-testid="agent-input-box"] [contenteditable="true"]') ||
+        cc || document.activeElement;
+    } catch (e) { return null; }
+  }
+  function buildDt(fileList) {
+    var dt = new DataTransfer();
+    for (var i = 0; i < fileList.length; i++) {
+      try { dt.items.add(fileList[i]); } catch (e) {}
+    }
+    return dt;
+  }
+  function dispatchPasteFiles(target, fileList) {
+    if (!target) return false;
+    var dt = buildDt(fileList);
+    try { if (target.focus) target.focus(); } catch (e0) {}
+    var evt;
+    try { evt = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }); }
+    catch (e1) { evt = new Event('paste', { bubbles: true, cancelable: true }); }
+    if (!evt.clipboardData || !evt.clipboardData.files || !evt.clipboardData.files.length) {
+      try { Object.defineProperty(evt, 'clipboardData', { value: dt, configurable: true }); } catch (e2) {}
+    }
+    target.dispatchEvent(evt);
+    return true;
+  }
+  function dispatchDropFiles(target, fileList) {
+    if (!target) return false;
+    var dt = buildDt(fileList);
+    var types = ['dragenter', 'dragover', 'drop'];
+    for (var t = 0; t < types.length; t++) {
+      var e;
+      try { e = new DragEvent(types[t], { bubbles: true, cancelable: true, dataTransfer: dt }); }
+      catch (e1) { e = new Event(types[t], { bubbles: true, cancelable: true }); }
+      if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) {
+        try { Object.defineProperty(e, 'dataTransfer', { value: dt, configurable: true }); } catch (e2) {}
+      }
+      try { target.dispatchEvent(e); } catch (e3) {}
+    }
+    return true;
+  }
   try {
-    var rawItems = (msg && Array.isArray(msg.files) && msg.files.length) ? msg.files.slice(0, 8) : [msg || {}];
+    var rawItems = (msg && Array.isArray(msg.files) && msg.files.length) ? msg.files.slice(0, 10) : [msg || {}];
     var files = [];
     for (var fi = 0; fi < rawItems.length; fi++) {
       var it = rawItems[fi] || {};
@@ -5316,21 +5408,36 @@ function attachPickedFile(msg) {
       if (cand.multiple) score += 1;
       if (score >= bestScore) { bestScore = score; input = cand; }
     }
-    if (!input) { ack(false, 'file_input_missing', countNow()); return; }
+    var pasteTarget = findPasteTarget();
+    if (!input && !pasteTarget) { ack(false, 'file_input_missing', countNow()); return; }
     var before = countNow();
-    var dt = new DataTransfer();
-    for (var k = 0; k < files.length; k++) dt.items.add(files[k]);
-    try {
-      var desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files');
-      if (desc && typeof desc.set === 'function') desc.set.call(input, dt.files);
-      else input.files = dt.files;
-    } catch (e1) { try { input.files = dt.files; } catch (e2) {} }
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
+    var usedPaste = false, usedDrop = false;
+    if (input) {
+      var dt = new DataTransfer();
+      for (var k = 0; k < files.length; k++) dt.items.add(files[k]);
+      try {
+        var desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files');
+        if (desc && typeof desc.set === 'function') desc.set.call(input, dt.files);
+        else input.files = dt.files;
+      } catch (e1) { try { input.files = dt.files; } catch (e2) {} }
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      dispatchPasteFiles(pasteTarget, files);
+      usedPaste = true;
+    }
     var attempts = 0;
     var poll = setInterval(function () {
       if (acked) { clearInterval(poll); return; }
       attempts++;
+      if (!usedPaste && attempts === 10 && pasteTarget) {
+        try { dispatchPasteFiles(pasteTarget, files); } catch (ep) {}
+        usedPaste = true;
+      }
+      if (!usedDrop && attempts === 22 && (comp || pasteTarget)) {
+        try { dispatchDropFiles(comp || pasteTarget, files); } catch (ed) {}
+        usedDrop = true;
+      }
       var now = countNow();
       var hasName = false;
       try {
@@ -5378,6 +5485,33 @@ function removePickedAttachments(msg) {
       if (tries >= 24) { clearInterval(timer); ack(removed > 0 || left === 0, left); }
     }, 80);
   } catch (e) { ack(false, composerAttachmentCount()); }
+}
+
+function removeAttachmentAt(msg) {
+  var id = normText((msg && (msg.requestId || msg.id)) || ('rem' + Date.now()));
+  var idx = Number(msg && msg.index);
+  var acked = false;
+  function ack(ok, count) {
+    if (acked) return;
+    acked = true;
+    var n = Math.max(0, Number(count || 0));
+    sendPort({ type: 'actionResult', action: 'removeAttachmentAt:' + id + ':' + n, ok: !!ok });
+    emitActionAck({ requestId: id, action: 'removeAttachmentAt', ok: !!ok, reason: '', count: n });
+  }
+  try {
+    var sel = '[data-testid="input-attachment-remove"], [data-testid*="attachment-remove"], [data-testid*="remove-attachment"], [aria-label*="Remove attachment" i], [aria-label*="Remove image" i], [aria-label*="Remove file" i]';
+    var comp = getComposer() || document.querySelector('[data-testid="agent-input-box"]') || document;
+    var nodes = Array.prototype.slice.call(comp.querySelectorAll(sel)).filter(function (el) { return el && !el.disabled; });
+    if (!nodes.length) nodes = Array.prototype.slice.call(document.querySelectorAll(sel)).filter(function (el) { return el && !el.disabled; });
+    if (isFinite(idx) && idx >= 0 && idx < nodes.length) {
+      try { nodes[idx].click(); } catch (e) {}
+      setTimeout(function () { ack(true, composerAttachmentCount()); }, 160);
+    } else {
+      ack(true, composerAttachmentCount());
+    }
+  } catch (e) {
+    ack(false, composerAttachmentCount());
+  }
 }
 
     function insertComposerText(text, append) {
@@ -7613,6 +7747,7 @@ function removePickedAttachments(msg) {
         var msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
         if (!msg || !msg.cmd) return;
         switch (msg.cmd) {
+          case 'setIceIpMap': if (msg.data && typeof window.__agUpdateIceIpMap === 'function') window.__agUpdateIceIpMap(msg.data); break;
           case 'setMode': setMode(msg.mode); break;
           case 'setUser': setUser(msg); break;
           case 'openConversation': if (isUiOwnerFrame()) openConversation(msg); break;
@@ -7640,6 +7775,7 @@ function removePickedAttachments(msg) {
           case 'appendComposerText': insertComposerText(msg.text, msg.append !== false); break;
           case 'attachPickedFile': attachPickedFile(msg); break;
           case 'removePickedAttachments': removePickedAttachments(msg); break;
+          case 'removeAttachmentAt': removeAttachmentAt(msg); break;
           case 'openAutomationNew': if (isUiOwnerFrame()) openAutomationNew(msg); break;
           case 'setAutomationField': if (isUiOwnerFrame()) setAutomationField(msg); break;
           case 'addAutomationTrigger': if (isUiOwnerFrame()) addAutomationTrigger(msg); break;
@@ -7700,34 +7836,104 @@ function removePickedAttachments(msg) {
     }
 
     // ---- Local Notification Bridge (Web Notification API + DOM Transitions) -
-    var lastNotifyAt = { choice: 0, done: 0 };
+    var lastNotifyAt = {};
+    var lastConvSnap = {};
+    var convSnapSeeded = false;
+    var lastRunningAutos = {};
+    var autoSnapSeeded = false;
     var wasAgentWorking = false;
     var agentWorkStartedAt = 0;
     var hadChoicePrompt = false;
 
     function classifyNotifyKind(title, body) {
       var combined = ((title || '') + ' ' + (body || '')).toLowerCase();
+      if (/automation|sidecar|自动化|定时任务/.test(combined)) {
+        return 'automation';
+      }
       if (/approv|confirm|permission|choice|question|input|allow|accept|proceed|review|waiting|select|选择|确认|授权/.test(combined)) {
         return 'choice';
       }
       return 'done';
     }
 
-    function emitLocalNotify(kind, title, body) {
+    function emitLocalNotify(kind, title, body, convIdOverride, urlOverride) {
       try {
-        var k = kind === 'choice' ? 'choice' : 'done';
-        var now = Date.now();
-        if (now - (lastNotifyAt[k] || 0) < 12000) return;
-        lastNotifyAt[k] = now;
+        var k = (kind === 'choice' || kind === 'automation') ? kind : 'done';
         var route = getRouteInfo();
+        var cid = normText(convIdOverride) || route.conversationId || '';
+        var cooldownKey = k + ':' + (cid || 'global');
+        var now = Date.now();
+        if (now - (lastNotifyAt[cooldownKey] || 0) < 12000) return;
+        lastNotifyAt[cooldownKey] = now;
+        var defaultTitle = k === 'choice'
+          ? 'Antigravity needs your input'
+          : (k === 'automation' ? 'Automation started' : 'Antigravity finished task');
+        var defaultBody = k === 'choice'
+          ? 'Agent is waiting for your choice or approval.'
+          : (k === 'automation' ? 'A remote automation has started running.' : 'Agent has completed the current task.');
         sendPort({
           type: 'localNotify',
           kind: k,
-          title: normText(title) || (k === 'choice' ? 'Antigravity needs your input' : 'Antigravity finished task'),
-          body: normText(body) || (k === 'choice' ? 'Agent is waiting for your choice or approval.' : 'Agent has completed the current task.'),
-          conversationId: route.conversationId || '',
-          url: location.href
+          title: normText(title) || defaultTitle,
+          body: normText(body) || defaultBody,
+          conversationId: cid,
+          url: urlOverride || location.href
         });
+      } catch (e) {}
+    }
+
+    function trackConversationListNotifications(items) {
+      try {
+        if (!items || !items.length) return;
+        if (!convSnapSeeded) {
+          for (var i = 0; i < items.length; i++) {
+            var s = items[i];
+            if (s && s.id) lastConvSnap[s.id] = { running: !!s.running, unread: !!s.unread };
+          }
+          convSnapSeeded = true;
+          return;
+        }
+        for (var j = 0; j < items.length; j++) {
+          var it = items[j];
+          if (!it || !it.id) continue;
+          var prev = lastConvSnap[it.id];
+          if (prev && prev.running && !it.running) {
+            emitLocalNotify('done', 'Antigravity finished task', it.title || it.preview || 'A remote conversation finished.', it.id, it.url || location.href);
+          } else if (prev && !prev.unread && it.unread) {
+            emitLocalNotify('done', 'New remote message', it.title || it.preview || 'You received a new message.', it.id, it.url || location.href);
+          }
+          lastConvSnap[it.id] = { running: !!it.running, unread: !!it.unread };
+        }
+      } catch (e) {}
+    }
+
+    function checkAutomationStartNotifications() {
+      try {
+        var nodes = document.querySelectorAll('[data-testid*="sidecar"], [data-testid*="automation"], [data-sidecar-id]');
+        var cur = {};
+        var titles = {};
+        for (var i = 0; i < nodes.length; i++) {
+          var el = nodes[i];
+          if (!visible(el)) continue;
+          if (el.querySelector && el.querySelectorAll('[data-sidecar-id]').length > 1) continue;
+          var id = normText(el.getAttribute('data-sidecar-id') || el.getAttribute('data-testid') || '');
+          if (!id) continue;
+          var text = normText(el.innerText || el.textContent || '');
+          if (text.length > 400) continue;
+          cur[id] = detectRowRunning(el) || /\b(?:running)\b|运行中/i.test(text);
+          titles[id] = text.split(/\s{2,}|\n/)[0].slice(0, 80);
+        }
+        if (!autoSnapSeeded) {
+          lastRunningAutos = cur;
+          autoSnapSeeded = true;
+          return;
+        }
+        for (var key in cur) {
+          if (Object.prototype.hasOwnProperty.call(cur, key) && cur[key] && !lastRunningAutos[key]) {
+            emitLocalNotify('automation', 'Automation started', titles[key] || key, key, location.href);
+          }
+        }
+        lastRunningAutos = cur;
       } catch (e) {}
     }
 
@@ -7784,6 +7990,7 @@ function removePickedAttachments(msg) {
     function checkAgentActivityNotifications() {
       try {
         if (!isUiOwnerFrame()) return;
+        checkAutomationStartNotifications();
         var conv = document.querySelector('[data-testid="conversation-view"]');
         if (!conv) {
           wasAgentWorking = false;

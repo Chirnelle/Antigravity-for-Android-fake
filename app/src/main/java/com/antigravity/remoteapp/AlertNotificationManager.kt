@@ -71,6 +71,11 @@ object AlertNotificationManager {
             e.contains("action_required")
     }
 
+    private fun isAutomationEvent(eventType: String): Boolean {
+        val e = eventType.trim().lowercase()
+        return e.contains("automation") || e.contains("sidecar")
+    }
+
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -338,6 +343,12 @@ object AlertNotificationManager {
         val safeLink = deepLink.trim().takeIf { QrPayloadParser.isOfficialUrl(it) }.orEmpty()
         val sid = sessionId.trim()
         val groupKey = if (sid.isNotEmpty()) "s:$sid" else "general"
+        val eventBucket = when {
+            isChoiceEvent(eventType) -> "choice"
+            isAutomationEvent(eventType) -> "automation"
+            else -> "done"
+        }
+        val cooldownKey = "$groupKey:$eventBucket"
         val now = System.currentTimeMillis()
 
         var forceSilent = usingPc ||
@@ -345,11 +356,11 @@ object AlertNotificationManager {
             AppPrefs.isSessionMuted(app, sid)
         if (!forceSilent) {
             synchronized(stateLock) {
-                val last = lastLoudAlertAt[groupKey]
+                val last = lastLoudAlertAt[cooldownKey]
                 if (last != null && now - last < LOUD_COOLDOWN_MS) {
                     forceSilent = true
                 } else {
-                    lastLoudAlertAt[groupKey] = now
+                    lastLoudAlertAt[cooldownKey] = now
                 }
             }
         }
@@ -358,7 +369,11 @@ object AlertNotificationManager {
             isChoiceEvent(eventType) -> CHANNEL_AGENT_CHOICE
             else -> CHANNEL_AGENT_DONE
         }
-        val notifId = notificationIdForSession(sid)
+        val notifId = if (isAutomationEvent(eventType) && sid.isNotBlank()) {
+            notificationIdForSession("$sid:auto")
+        } else {
+            notificationIdForSession(sid)
+        }
         val summary = extractFirstSentence(body, safeTitle)
 
         val launch = Intent(app, MainActivity::class.java).apply {

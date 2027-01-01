@@ -24,6 +24,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
@@ -42,6 +43,7 @@ import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
+import android.webkit.ConsoleMessage
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -59,6 +61,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -104,9 +107,9 @@ class MainActivity : AppCompatActivity() {
         private val INSTANCE_ROUTE = Regex("/r/([A-Za-z0-9_-]{8,96})")
         private val REMOTE_CONTROL_URL = Regex("^https://antigravity\\.google\\.com/r/", RegexOption.IGNORE_CASE)
         private const val PATCH_STYLE_ID = "ag_mobile_patch_style"
-        private const val MAX_ATTACH_FILES = 8
+        private const val MAX_ATTACH_FILES = 10
         private const val MAX_ATTACH_BYTES = 3 * 1024 * 1024
-        private const val MAX_TOTAL_ATTACH_BYTES = 6 * 1024 * 1024
+        private const val MAX_TOTAL_ATTACH_BYTES = 15 * 1024 * 1024
 
         /** True while MainActivity is resumed; read by KeepAliveService warm-hold timeout. */
         @Volatile
@@ -250,6 +253,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webDialogController: WebDialogBridgeController
     private var attachSeq: Int = 0
     @Volatile private var lastAttachLabel: String = ""
+    @Volatile private var lastAttachThumbnail: Bitmap? = null
+    private val attachedComposerItems = mutableListOf<ComposerAttachmentItem>()
+    private val pendingAttachBatches = HashMap<String, List<ComposerAttachmentItem>>()
     private var automationReqSeq: Int = 0
 
     private var oauthOverlay: FrameLayout? = null
@@ -269,6 +275,12 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingBatteryAfterNotification = false
     private var permissionOnboardingStarted = false
+    private var lastProxyDialogAtMs = 0L
+    private var lastTunAutoReloadAtMs = 0L
+    private var lastPreloadPrioritySig = ""
+    private var proxyWarningDialog: AlertDialog? = null
+    private var lastProxyResult: ProxyDiagnostics.Result? = null
+    private var lastProxyDetail: String = ""
 
     private var deepLinkHandled = false
     private var pendingOpenTerminal = false
@@ -302,6 +314,13 @@ class MainActivity : AppCompatActivity() {
                     openOnboardingOverlay()
                 }
             }
+            lastProxyResult?.let { it.isUnhandledIssue || (netIssue && (it.isProxyLikely || it.isDnsBroken)) } == true ->
+                conversationsView.setConnectionBanner(
+                    "Proxy/VPN issue detected, tap for advice",
+                    "advice"
+                ) {
+                    maybeDiagnoseProxyIssue(detail = lastProxyDetail, force = true, showDialog = true)
+                }
             netIssue && SystemClock.uptimeMillis() < conversationsRetryingUntil ->
                 conversationsView.setConnectionBanner("Retrying…")
             netIssue ->
@@ -333,6 +352,8 @@ class MainActivity : AppCompatActivity() {
     private fun handlePcBridgeLocalCommand(sendId: String = "") {
         if (sendId.isNotEmpty() && ::conversationOverlay.isInitialized) {
             conversationOverlay.onSendResult(sendId, true)
+            attachedComposerItems.clear()
+            pendingAttachBatches.clear()
         }
         val token = AppPrefs.bridgeToken(this).trim()
         if (token.isEmpty()) {
@@ -381,8 +402,12 @@ class MainActivity : AppCompatActivity() {
         conversationRecoverBackoff.reset()
         webLoadErrorBackoff.reset()
         cancelWebLoadErrorRetry()
-        ConnectionSupervisor.softReconnect()
-        WebViewHolder.reloadOrLoad(KeepAliveService.START_URL)
+        BridgeAutoDiscovery.onNetworkChanged(applicationContext)
+        TunFakeIpCompat.evaluateAsync(applicationContext, force = true) {
+            ConnectionSupervisor.softReconnect()
+            WebViewHolder.reloadOrLoad(KeepAliveService.START_URL)
+            maybeDiagnoseProxyIssue(detail = "", force = true, showDialog = false)
+        }
         armConversationsSyncWatchdog()
         updateConversationsConnectionBanner()
         uiHandler.postDelayed({ updateConversationsConnectionBanner() }, 8_100L)
@@ -615,7 +640,13 @@ class MainActivity : AppCompatActivity() {
     private fun onConversationsSynced() {
         conversationsSyncedSinceArm = true
         conversationsStalled = false
+        webLoadErrorUrl = ""
+        webLoadErrorRetryAttempt = 0
         onboardingPromptedForSession = false
+        if (lastProxyResult?.isAutoHealed == true) {
+            lastProxyResult = null
+            lastProxyDetail = ""
+        }
         updateConversationsConnectionBanner()
     }
     private var snapshotOverlay: View? = null
@@ -679,9 +710,15 @@ class MainActivity : AppCompatActivity() {
             if (uris.isNotEmpty()) attachPickedUris(uris.toList())
         }
 
+    private val photoPickerLauncher: ActivityResultLauncher<PickVisualMediaRequest> =
+        registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_ATTACH_FILES)) { uris ->
+            if (!uris.isNullOrEmpty()) attachPickedUris(uris)
+        }
+
 
     private val notificationPermissionLauncher: ActivityResultLauncher<String> =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            AppPrefs.markNotificationPermissionPrompted(this)
             val fromOnboarding = pendingBatteryAfterNotification
             pendingBatteryAfterNotification = false
             refreshConnectionState()
@@ -1187,9 +1224,12 @@ class MainActivity : AppCompatActivity() {
             conversationsView.setLoading(false)
             onConversationsSynced()
             refreshPcPinnedConversations()
-            // List syncs arrive often; preloading reads cache files, so throttle it.
+            // Re-prioritize preload immediately when finished/pinned state changes (5s debounce).
+            val sig = json.hashCode().toString()
             val now = SystemClock.uptimeMillis()
-            if (now - lastConversationPreloadAt > 30_000L) {
+            val sigChanged = sig != lastPreloadPrioritySig
+            if ((sigChanged && now - lastConversationPreloadAt > 5_000L) || now - lastConversationPreloadAt > 30_000L) {
+                lastPreloadPrioritySig = sig
                 lastConversationPreloadAt = now
                 Thread { PreloadCacheStore.preloadRecentConversations(applicationContext) }.start()
             }
@@ -1303,6 +1343,8 @@ class MainActivity : AppCompatActivity() {
                             conversationOverlay.onSendResult(sentId, ok, if (ok) "" else AndroidBridge.lastShellActionError)
                         }
                         if (ok) {
+                            attachedComposerItems.clear()
+                            pendingAttachBatches.clear()
                             uiHandler.postDelayed({ requestConversationSnapshot() }, 260L)
                             uiHandler.postDelayed({ requestConversationSnapshot() }, 720L)
                         }
@@ -1517,13 +1559,33 @@ class MainActivity : AppCompatActivity() {
                     sendConversationMessagePayload(id, text, tokensJson)
                 }
 
+                override fun onAttachImageUris(uris: List<Uri>) {
+                    if (uris.isNotEmpty()) attachPickedUris(uris)
+                }
+
                 override fun onClearAttachments() {
+                    attachedComposerItems.clear()
+                    pendingAttachBatches.clear()
                     val cmd = JSONObject()
                         .put("cmd", "removePickedAttachments")
                         .put("requestId", "clr:" + SystemClock.uptimeMillis())
                     if (!WebViewHolder.postToAppFrame(cmd) && ::conversationOverlay.isInitialized) {
                         conversationOverlay.setAttachedCount(0)
                     }
+                }
+
+                override fun onRemoveAttachment(index: Int) {
+                    if (index in attachedComposerItems.indices) {
+                        attachedComposerItems.removeAt(index)
+                    }
+                    if (::conversationOverlay.isInitialized) {
+                        conversationOverlay.setAttachments(attachedComposerItems)
+                    }
+                    val cmd = JSONObject()
+                        .put("cmd", "removeAttachmentAt")
+                        .put("requestId", "rem:" + (++attachSeq))
+                        .put("index", index)
+                    WebViewHolder.postToAppFrame(cmd)
                 }
 
                 override fun onEditMessage(id: String, userOrdinal: Int, text: String) {
@@ -1864,6 +1926,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             maybeRunPermissionOnboarding()
         }
+        if (!AppPrefs.isTunCompatEnabled(this)) maybeDiagnoseProxyIssue(detail = "", force = false, showDialog = true)
         val connection = connectionView
         if (connection != null && subpageStack.contains(connection)) {
             refreshConnectionState()
@@ -1945,6 +2008,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isForeground = false
+        proxyWarningDialog?.dismiss()
+        proxyWarningDialog = null
         bridgeUrlReceiver?.let { runCatching { unregisterReceiver(it) } }
         bridgeUrlReceiver = null
         snapshotSessionActive = false
@@ -2681,6 +2746,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleMainFrameLoadError(failedUrl: String?, errorCode: Int, description: String?) {
         if (errorCode == -3 || errorCode == WebViewClient.ERROR_UNSUPPORTED_SCHEME) return
+        val descStr = description.orEmpty()
+        val isProxyConnErr = errorCode == -5 ||
+            errorCode == -111 ||
+            errorCode == -130 ||
+            errorCode == -131 ||
+            errorCode == -155 ||
+            descStr.contains("ERR_PROXY", ignoreCase = true) ||
+            descStr.contains("PROXY_CONNECTION_FAILED", ignoreCase = true) ||
+            descStr.contains("ERR_TUNNEL", ignoreCase = true) ||
+            descStr.contains("TUNNEL_CONNECTION_FAILED", ignoreCase = true)
+        val hasActiveProxyEnv = TunFakeIpCompat.state.mode != TunFakeIpCompat.Mode.INACTIVE ||
+            ProxyDiagnostics.detectActiveVpnOrProxy(applicationContext).let { it.first || it.second.isNotBlank() }
+        val isProxyTimeoutOrReset = hasActiveProxyEnv && (
+            errorCode == -105 || errorCode == -118 || errorCode == -8 || errorCode == -101 || errorCode == -100 ||
+                descStr.contains("ERR_NAME_NOT_RESOLVED", ignoreCase = true) ||
+                descStr.contains("ERR_TIMED_OUT", ignoreCase = true) ||
+                descStr.contains("ERR_CONNECTION_TIMED_OUT", ignoreCase = true) ||
+                descStr.contains("ERR_CONNECTION_RESET", ignoreCase = true) ||
+                descStr.contains("ERR_CONNECTION_CLOSED", ignoreCase = true)
+            )
+        if (isProxyConnErr) {
+            TunFakeIpCompat.resetOnProxyError(applicationContext)
+        } else if (isProxyTimeoutOrReset) {
+            TunFakeIpCompat.evaluateAsync(applicationContext, force = true, escalateOnError = true)
+        }
         val cleanFailed = failedUrl?.trim().orEmpty()
         val inGuard = isConversationWebGuardActive()
         val allowedOfficial = if (inGuard) lastAllowedConversationUrl.trim().ifBlank { cleanFailed } else cleanFailed
@@ -2730,6 +2820,7 @@ class MainActivity : AppCompatActivity() {
                             true
                         )
                     }
+                    maybeDiagnoseProxyIssue(detail = decision.message, force = true, showDialog = true)
                     // Never stay on the error screen forever: keep retrying with backoff.
                     scheduleConversationAutoRecover()
                 }
@@ -2884,6 +2975,7 @@ class MainActivity : AppCompatActivity() {
         conversationRecoverBackoff.reset()
         webLoadErrorBackoff.reset()
         BridgeAutoDiscovery.onNetworkChanged(applicationContext)
+        TunFakeIpCompat.evaluateAsync(applicationContext, force = true)
         resumeStalledConversationLoad()
         if (webLoadErrorUrl.isNotBlank() && webLoadErrorRetryRunnable == null &&
             currentMode != ShellMode.CONVERSATION_CARD) {
@@ -3848,6 +3940,14 @@ class MainActivity : AppCompatActivity() {
                 val reqUrl = request.url?.toString().orEmpty()
                 val status = errorResponse?.statusCode ?: 0
                 if (status <= 0) return
+                if (status == 407 || ((status == 502 || status == 504) && (
+                        TunFakeIpCompat.state.mode != TunFakeIpCompat.Mode.INACTIVE ||
+                            ProxyDiagnostics.detectActiveVpnOrProxy(applicationContext).second.isNotBlank()
+                        ))
+                ) {
+                    Log.w(TAG, "Main-frame proxy HTTP $status on $reqUrl — triggering proxy self-heal")
+                    TunFakeIpCompat.resetOnProxyError(applicationContext)
+                }
                 if (status == 404) {
                     Log.w(TAG, "Main-frame 404 on $reqUrl — recovering")
                     runOnUiThread {
@@ -3989,6 +4089,46 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebChromeClient(): WebChromeClient {
         return object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                val msg = consoleMessage?.message().orEmpty()
+                if (msg.startsWith("[AG-WebRTC-HOST] ")) {
+                    TunFakeIpCompat.registerExtraIceHostAsync(applicationContext, msg.removePrefix("[AG-WebRTC-HOST] ").trim())
+                    return super.onConsoleMessage(consoleMessage)
+                }
+                // Our own TUN rewrite diagnostic logs may legitimately contain hostnames such as
+                // rt.turns.goog. They are informational only and must never be treated as errors.
+                if (msg.startsWith("[AG-WebRTC-TUN]")) {
+                    return super.onConsoleMessage(consoleMessage)
+                }
+                val lowerMsg = msg.lowercase()
+                // Expected WebRTC -> WebChannel fallback transitions are informational; treating them
+                // as failures caused a proxy/tunnel reload loop that killed the WebChannel session.
+                if (lowerMsg.contains("fell back to the webchannel") ||
+                    lowerMsg.contains("falling back to webchannel") ||
+                    lowerMsg.contains("webrtc transport fell back") ||
+                    lowerMsg.contains("liveness probe timed out")
+                ) {
+                    Log.i(TAG, "Ignoring expected WebRTC->WebChannel fallback log: ${msg.take(160)}")
+                    return super.onConsoleMessage(consoleMessage)
+                }
+                if (msg.contains("stun.l.google.com", ignoreCase = true) ||
+                    msg.contains("rt.turns.goog", ignoreCase = true) ||
+                    msg.contains("tunnel session closed", ignoreCase = true) ||
+                    msg.contains("instance is unreachable", ignoreCase = true) ||
+                    msg.contains("errorcode: -105", ignoreCase = true) ||
+                    (msg.contains("streamAgentStateUpdates", ignoreCase = true) && (
+                        lowerMsg.contains("http status code: 0") ||
+                        lowerMsg.contains("failed to fetch") ||
+                        lowerMsg.contains("err_name_not_resolved") ||
+                        lowerMsg.contains("err_connection") ||
+                        lowerMsg.contains("network error")
+                    ))
+                ) {
+                    handleWebRtcOrTunnelError(msg.take(180))
+                }
+                return super.onConsoleMessage(consoleMessage)
+            }
+
             override fun onShowCustomView(view: View?, callback: WebChromeClient.CustomViewCallback?) {
                 // Headless engine: refuse fullscreen media surfaces immediately.
                 try {
@@ -6330,7 +6470,8 @@ class MainActivity : AppCompatActivity() {
             nv.onRequestNotificationPermission = {
                 if (!isNotificationPermissionGranted() &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+                    (!AppPrefs.isNotificationPermissionPrompted(this) ||
+                        shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))
                 ) {
                     requestNotificationPermission()
                 } else {
@@ -6603,15 +6744,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun maybeRunPermissionOnboarding() {
         if (permissionOnboardingStarted) return
-        if (AppPrefs.isPermissionOnboardingDone(this)) return
+        val needNotification = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !isNotificationPermissionGranted() &&
+            !AppPrefs.isNotificationPermissionPrompted(this)
+        val onboardingDone = AppPrefs.isPermissionOnboardingDone(this)
+        if (onboardingDone && !needNotification) return
         permissionOnboardingStarted = true
         AppPrefs.markPermissionOnboardingDone(this)
-        val needNotification = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !isNotificationPermissionGranted()
         if (needNotification) {
-            pendingBatteryAfterNotification = true
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else if (!isIgnoringBatteryOptimizations()) {
+            pendingBatteryAfterNotification = !onboardingDone && !isIgnoringBatteryOptimizations()
+            val host = if (::rootContainer.isInitialized) rootContainer else window.decorView
+            host.postDelayed({
+                if (!isFinishing && !isDestroyed && !isNotificationPermissionGranted()) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }, 450L)
+        } else if (!onboardingDone && !isIgnoringBatteryOptimizations()) {
             openBatteryOptimizationSettings()
         }
     }
@@ -6635,6 +6783,267 @@ class MainActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { marginStart = dp(4) }
         setOnClickListener { onClick() }
+    }
+
+    /**
+     * WebRTC / tunnel 失败（含 Chromium net error -105）时的统一处理：
+     * 1) 先强制重新评估 TUN/FakeIP 兼容层（带升级），
+     * 2) 若刚好从 INACTIVE 变为已激活，则自动 reload WebView 让代理/ICE 映射生效，
+     * 3) 否则回退到常规代理诊断（含弹窗，受既有节流保护）。
+     */
+    private fun handleWebRtcOrTunnelError(detail: String) {
+        if (isFinishing || isDestroyed) return
+        val previousMode = TunFakeIpCompat.state.mode
+        TunFakeIpCompat.evaluateAsync(this, force = true, escalateOnError = true) { newState ->
+            if (isFinishing || isDestroyed) return@evaluateAsync
+            val newlyActivated = previousMode == TunFakeIpCompat.Mode.INACTIVE &&
+                newState.mode != TunFakeIpCompat.Mode.INACTIVE
+            if (newlyActivated) {
+                val now = SystemClock.elapsedRealtime()
+                if (lastTunAutoReloadAtMs == 0L || now - lastTunAutoReloadAtMs >= 45_000L) {
+                    lastTunAutoReloadAtMs = now
+                    Log.i(TAG, "TUN compat activated (${newState.mode}); auto-reloading WebView. detail=$detail")
+                    lastProxyResult = null
+                    updateConversationsConnectionBanner()
+                    val webView = WebViewHolder.get()
+                    if (webView != null) webView.reload() else maybeDiagnoseProxyIssue(detail = detail, force = false, showDialog = true)
+                } else {
+                    Log.i(TAG, "TUN compat activated (${newState.mode}); reload suppressed by 45s cooldown. detail=$detail")
+                }
+                return@evaluateAsync
+            }
+            if (newState.mode != TunFakeIpCompat.Mode.INACTIVE) {
+                // 兼容层已激活：绝不 reload（会打断 WebChannel 回退恢复），也不再弹代理告警框。
+                Log.i(TAG, "TUN compat already active (${newState.mode}); letting WebView/WebChannel recover without reload. detail=$detail")
+                maybeDiagnoseProxyIssue(detail = detail, force = false, showDialog = false)
+                return@evaluateAsync
+            }
+            maybeDiagnoseProxyIssue(detail = detail, force = false, showDialog = true)
+        }
+    }
+
+    private fun maybeDiagnoseProxyIssue(detail: String = "", force: Boolean = false, showDialog: Boolean = true) {
+        ProxyDiagnostics.checkAsync(this, force = force) { result ->
+            if (isFinishing || isDestroyed) return@checkAsync
+            val netCurrentlyBroken = !ConnectionSupervisor.isOnline || webLoadErrorUrl.isNotBlank() || conversationsStalled
+            val hasActionableProxyIssue = result.isUnhandledIssue ||
+                (netCurrentlyBroken && (result.isProxyLikely || result.isDnsBroken))
+            if (!hasActionableProxyIssue && !(force && showDialog && (result.isProxyLikely || result.isDnsBroken))) {
+                if (lastProxyResult != null) {
+                    lastProxyResult = null
+                    lastProxyDetail = ""
+                    updateConversationsConnectionBanner()
+                }
+                return@checkAsync
+            }
+            lastProxyResult = result
+            if (detail.isNotBlank()) lastProxyDetail = detail
+            updateConversationsConnectionBanner()
+            Log.w(
+                TAG,
+                "ProxyDiagnostics hit: vpn=${result.hasVpn} proxy=${result.proxyHost} fake=${result.fakeIpDomains} unresolved=${result.unresolvedDomains}"
+            )
+            if (currentMode == ShellMode.CONVERSATION_CARD &&
+                ::conversationOverlay.isInitialized &&
+                conversationOverlay.isWebLoadingMaskShowing()
+            ) {
+                conversationOverlay.renderLoadingMaskPhase(
+                    WebLoadingPhase.ERROR_RECOVERABLE,
+                    ProxyDiagnostics.shortWarning(result),
+                    true
+                )
+            }
+            if (!showDialog) return@checkAsync
+            val now = SystemClock.elapsedRealtime()
+            if (!force && lastProxyDialogAtMs > 0L && now - lastProxyDialogAtMs < 60_000L) return@checkAsync
+            if (proxyWarningDialog?.isShowing == true) return@checkAsync
+            lastProxyDialogAtMs = now
+            showStyledProxyWarningDialog(result, lastProxyDetail)
+        }
+    }
+
+    private fun showStyledProxyWarningDialog(result: ProxyDiagnostics.Result, detail: String) {
+        val palette = ShellPalette.of(false)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(20), dp(22), dp(20))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(24).toFloat()
+                setColor(palette.surface)
+                setStroke(dp(1), palette.divider)
+            }
+        }
+
+        val badge = TextView(this).apply {
+            text = "Proxy / VPN Issue"
+            setTextColor(0xFF5F4B00.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = ShellFonts.medium(this@MainActivity)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(0xFFFEF7E0.toInt())
+                setStroke(dp(1), 0xFFF5DF9D.toInt())
+            }
+        }
+        card.addView(
+            badge,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val titleView = TextView(this).apply {
+            text = "Proxy/VPN connection issue"
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            typeface = ShellFonts.bold(this@MainActivity)
+            setPadding(0, dp(12), 0, dp(8))
+        }
+        card.addView(
+            titleView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val bodyScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+        }
+        val bodyContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val findings = buildString {
+            append("• Auto-fix status: ${TunFakeIpCompat.statusSummary()}\n")
+            if (result.isSystemProxyBroken && result.proxyHost.isNotBlank()) {
+                append("• System proxy unresponsive (${result.proxyHost}) — bypassed automatically\n")
+            }
+            result.fakeIpDomains.forEach { append("• ${it.first} resolved to fake-ip (${it.second})\n") }
+            result.unresolvedDomains.forEach { append("• $it could not be resolved\n") }
+            if (result.hasVpn) append("• Active VPN/TUN detected\n")
+            if (!result.isSystemProxyBroken && result.proxyHost.isNotBlank()) {
+                append("• System proxy detected: ${result.proxyHost}\n")
+            }
+            if (detail.isNotBlank()) append("\n$detail")
+        }.trim()
+
+        if (findings.isNotEmpty()) {
+            val findingsView = TextView(this).apply {
+                text = findings
+                setTextColor(palette.textSecondary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = ShellFonts.regular(this@MainActivity)
+                setLineSpacing(0f, 1.32f)
+            }
+            bodyContent.addView(
+                findingsView,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+            )
+        }
+
+        val adviceCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(16).toFloat()
+                setColor(palette.surfaceAlt)
+            }
+        }
+        val adviceTitle = TextView(this).apply {
+            text = "Suggestions"
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = ShellFonts.medium(this@MainActivity)
+            setPadding(0, 0, 0, dp(4))
+        }
+        val adviceBody = TextView(this).apply {
+            text = "1. Add stun.l.google.com and rt.turns.goog to your proxy fake-ip-filter (real DNS).\n2. Or temporarily disable TUN mode (use rule/system proxy) and tap Retry.\n3. If the instance is still unreachable, return to Conversations and reopen it."
+            setTextColor(palette.textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = ShellFonts.regular(this@MainActivity)
+            setLineSpacing(0f, 1.35f)
+        }
+        adviceCard.addView(adviceTitle)
+        adviceCard.addView(adviceBody)
+        bodyContent.addView(
+            adviceCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        bodyScroll.addView(bodyContent)
+        card.addView(
+            bodyScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(16), 0, 0)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(card)
+            .setCancelable(true)
+            .create()
+
+        val dismissBtn = TextView(this).apply {
+            text = "Got it"
+            setTextColor(palette.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = ShellFonts.medium(this@MainActivity)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(palette.surfaceAlt)
+            }
+            setOnClickListener { dialog.dismiss() }
+        }
+        val retryBtn = TextView(this).apply {
+            text = "Retry"
+            setTextColor(palette.onAccent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = ShellFonts.medium(this@MainActivity)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(palette.accent)
+            }
+            setOnClickListener {
+                dialog.dismiss()
+                TunFakeIpCompat.resetOnProxyError(applicationContext) {
+                    ConnectionSupervisor.softReconnect()
+                    WebViewHolder.reloadOrLoad(KeepAliveService.START_URL)
+                    maybeDiagnoseProxyIssue(detail = "", force = true, showDialog = false)
+                }
+            }
+        }
+        btnRow.addView(
+            dismissBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(10)
+            }
+        )
+        btnRow.addView(
+            retryBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        card.addView(btnRow)
+
+        dialog.setOnDismissListener { proxyWarningDialog = null }
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        proxyWarningDialog = dialog
+        dialog.show()
+        dialog.window?.let { win ->
+            val targetWidth = (resources.displayMetrics.widthPixels * 0.88f).toInt()
+            win.setLayout(targetWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
     }
 
     private fun requestNotificationPermission() {
@@ -7726,10 +8135,7 @@ class MainActivity : AppCompatActivity() {
         val items = arrayOf("Photos", "Folder", "Browser", "Drive")
         AlertDialog.Builder(this).setTitle("Add context").setItems(items) { _, which ->
             when (which) {
-                0 -> {
-                    val i = Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                    try { attachmentPickerLauncher.launch(Intent.createChooser(i, "Select photo")) } catch (_: Exception) { Toast.makeText(this, "No photo picker available", Toast.LENGTH_SHORT).show() }
-                }
+                0 -> launchPhotoGalleryPicker()
                 1 -> {
                     val i = Intent(Intent.ACTION_GET_CONTENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     try { attachmentPickerLauncher.launch(Intent.createChooser(i, "Select file")) } catch (_: Exception) { Toast.makeText(this, "No file manager available", Toast.LENGTH_SHORT).show() }
@@ -7738,6 +8144,34 @@ class MainActivity : AppCompatActivity() {
                 3 -> Toast.makeText(this, "Google Drive picker is coming soon", Toast.LENGTH_SHORT).show()
             }
         }.show()
+    }
+
+    private fun launchPhotoGalleryPicker() {
+        try {
+            if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(this)) {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+                return
+            }
+        } catch (_: Exception) {}
+        try {
+            val pickIntent = Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
+                type = "image/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            attachmentPickerLauncher.launch(pickIntent)
+            return
+        } catch (_: Exception) {}
+        val fallback = Intent(Intent.ACTION_GET_CONTENT)
+            .setType("image/*")
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        try {
+            attachmentPickerLauncher.launch(Intent.createChooser(fallback, "Select photo"))
+        } catch (_: Exception) {
+            Toast.makeText(this, "No photo picker available", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun showComposerBrowserDialog() {
@@ -7758,22 +8192,8 @@ class MainActivity : AppCompatActivity() {
 
     private data class EncodedAttachment(val name: String, val mime: String, val bytes: ByteArray)
 
-    private fun guessAttachmentMime(name: String): String {
-        val ext = name.substringAfterLast('.', "").lowercase()
-        return when (ext) {
-            "png" -> "image/png"
-            "jpg", "jpeg" -> "image/jpeg"
-            "webp" -> "image/webp"
-            "gif" -> "image/gif"
-            "heic", "heif" -> "image/heic"
-            "pdf" -> "application/pdf"
-            "json" -> "application/json"
-            "txt", "md", "log" -> "text/plain"
-            "csv" -> "text/csv"
-            "zip" -> "application/zip"
-            else -> "application/octet-stream"
-        }
-    }
+    private fun guessAttachmentMime(name: String): String =
+        AttachmentUtils.guessMimeFromName(name)
 
     private fun readAttachmentBytesLimited(uri: Uri, limit: Int): ByteArray {
         val out = ByteArrayOutputStream()
@@ -7859,29 +8279,60 @@ class MainActivity : AppCompatActivity() {
             name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "file"
         }
         val mime = cr.getType(uri)?.takeIf { it.isNotBlank() } ?: guessAttachmentMime(name)
-        if (mime.startsWith("image/", true) && !mime.equals("image/gif", true)) {
+        if (AttachmentUtils.isImageMime(mime) && !mime.equals("image/gif", true)) {
             val bytes = compressAttachmentImage(uri) ?: readAttachmentBytesLimited(uri, MAX_ATTACH_BYTES)
-            return EncodedAttachment(name, "image/jpeg", bytes)
+            val finalMime = if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) "image/jpeg" else mime
+            val finalName = AttachmentUtils.normalizeFileNameForMime(name, finalMime, "image")
+            return EncodedAttachment(finalName, finalMime, bytes)
         }
         if (sizeHint > MAX_ATTACH_BYTES) throw AttachmentTooLargeException()
         val bytes = readAttachmentBytesLimited(uri, MAX_ATTACH_BYTES)
-        return EncodedAttachment(name, mime, bytes)
+        val finalName = AttachmentUtils.normalizeFileNameForMime(name, mime, "file")
+        return EncodedAttachment(finalName, mime, bytes)
+    }
+
+    private fun decodeAttachmentThumbnail(bytes: ByteArray, targetPx: Int = 96): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val w = bounds.outWidth
+            val h = bounds.outHeight
+            if (w <= 0 || h <= 0) return null
+            var sample = 1
+            while (maxOf(w, h) / (sample * 2) >= targetPx) sample *= 2
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        } catch (_: Exception) {
+            null
+        } catch (_: OutOfMemoryError) {
+            null
+        }
     }
 
     private fun attachPickedUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        if (uris.size > MAX_ATTACH_FILES) {
-            Toast.makeText(this, "Up to $MAX_ATTACH_FILES attachments at a time", Toast.LENGTH_SHORT).show()
+        val remaining = MAX_ATTACH_FILES - attachedComposerItems.size
+        if (remaining <= 0) {
+            Toast.makeText(this, "Up to $MAX_ATTACH_FILES attachments", Toast.LENGTH_SHORT).show()
+            return
         }
-        val limited = uris.take(MAX_ATTACH_FILES)
+        if (uris.size > remaining) {
+            Toast.makeText(this, "Up to $MAX_ATTACH_FILES attachments (extra items skipped)", Toast.LENGTH_SHORT).show()
+        }
+        val limited = uris.take(remaining)
         val requestId = "att:" + (++attachSeq)
+        if (::conversationOverlay.isInitialized) conversationOverlay.setAttachmentLoading("Attaching…")
         Toast.makeText(this, "Preparing attachments…", Toast.LENGTH_SHORT).show()
         Thread {
             val files = JSONArray()
+            val batchItems = ArrayList<ComposerAttachmentItem>()
             var totalBytes = 0
             var tooLarge = false
             var failed = false
-            for (uri in limited) {
+            for ((idx, uri) in limited.withIndex()) {
                 val enc = try {
                     encodeAttachment(uri)
                 } catch (_: AttachmentTooLargeException) {
@@ -7897,6 +8348,18 @@ class MainActivity : AppCompatActivity() {
                     break
                 }
                 totalBytes += enc.bytes.size
+                val isImg = AttachmentUtils.isImageMime(enc.mime)
+                val thumb = if (isImg) decodeAttachmentThumbnail(enc.bytes, 192) else null
+                batchItems.add(
+                    ComposerAttachmentItem(
+                        id = "$requestId:$idx",
+                        name = enc.name,
+                        mime = enc.mime,
+                        isImage = isImg,
+                        thumbnail = thumb,
+                        fullImageBytes = if (isImg) enc.bytes else null
+                    )
+                )
                 val b64 = Base64.encodeToString(enc.bytes, Base64.NO_WRAP)
                 files.put(
                     JSONObject().put("name", enc.name).put("mime", enc.mime).put("base64", b64)
@@ -7905,6 +8368,7 @@ class MainActivity : AppCompatActivity() {
             if (files.length() == 0) {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (::conversationOverlay.isInitialized) conversationOverlay.setAttachments(attachedComposerItems)
                     val msg = if (tooLarge) {
                         "File is too large (max ${MAX_ATTACH_BYTES / (1024 * 1024)} MB)"
                     } else {
@@ -7915,6 +8379,7 @@ class MainActivity : AppCompatActivity() {
                 return@Thread
             }
             val first = files.optJSONObject(0)
+            val firstItem = batchItems.firstOrNull()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (tooLarge) {
@@ -7923,6 +8388,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Some files could not be read", Toast.LENGTH_SHORT).show()
                 }
                 lastAttachLabel = first?.optString("name", "").orEmpty().trim()
+                if (firstItem != null) lastAttachThumbnail = firstItem.thumbnail
                 val cmd = JSONObject()
                     .put("cmd", "attachPickedFile")
                     .put("requestId", requestId)
@@ -7930,7 +8396,10 @@ class MainActivity : AppCompatActivity() {
                     .put("mime", first?.optString("mime", "application/octet-stream") ?: "application/octet-stream")
                     .put("base64", first?.optString("base64", "") ?: "")
                     .put("files", files)
+                pendingAttachBatches[requestId] = batchItems
                 if (!WebViewHolder.postToAppFrame(cmd)) {
+                    pendingAttachBatches.remove(requestId)
+                    if (::conversationOverlay.isInitialized) conversationOverlay.setAttachments(attachedComposerItems)
                     Toast.makeText(this, "Could not attach file", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -7940,16 +8409,30 @@ class MainActivity : AppCompatActivity() {
     private fun handleAttachActionAck(raw: String): Boolean {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return false
         val action = obj.optString("action", "").trim()
-        if (action != "attachFile" && action != "clearAttachments") return false
+        if (action != "attachFile" && action != "clearAttachments" && action != "removeAttachmentAt") return false
         val ok = obj.optBoolean("ok", false)
         val count = obj.optInt("count", 0).coerceAtLeast(0)
         val reason = obj.optString("reason", "").trim()
+        val reqId = obj.optString("requestId", "").trim()
         if (action == "attachFile") {
             if (ok) {
+                val batch = pendingAttachBatches.remove(reqId)
+                if (!batch.isNullOrEmpty()) {
+                    for (item in batch) {
+                        if (attachedComposerItems.size >= MAX_ATTACH_FILES) break
+                        attachedComposerItems.add(item)
+                    }
+                }
                 if (::conversationOverlay.isInitialized) {
-                    conversationOverlay.setAttachedCount(count, if (count == 1) lastAttachLabel else null)
+                    if (attachedComposerItems.isNotEmpty()) {
+                        conversationOverlay.setAttachments(attachedComposerItems)
+                    } else {
+                        conversationOverlay.setAttachedCount(count, if (count == 1) lastAttachLabel else null)
+                    }
                 }
             } else {
+                pendingAttachBatches.remove(reqId)
+                if (::conversationOverlay.isInitialized) conversationOverlay.setAttachments(attachedComposerItems)
                 val msg = when (reason) {
                     "empty_file" -> "The selected file was empty"
                     "datatransfer_unsupported" -> "Attachments are not supported on this page"
@@ -7960,11 +8443,20 @@ class MainActivity : AppCompatActivity() {
                 }
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
-        } else {
+        } else if (action == "clearAttachments") {
             if (ok) {
-                if (::conversationOverlay.isInitialized) conversationOverlay.setAttachedCount(count)
+                attachedComposerItems.clear()
+                pendingAttachBatches.clear()
+                if (::conversationOverlay.isInitialized) conversationOverlay.setAttachments(emptyList())
             } else {
                 Toast.makeText(this, "Could not remove attachment", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            if (ok && count == 0) {
+                attachedComposerItems.clear()
+                if (::conversationOverlay.isInitialized) conversationOverlay.setAttachments(emptyList())
+            } else if (::conversationOverlay.isInitialized) {
+                conversationOverlay.setAttachments(attachedComposerItems)
             }
         }
         return true

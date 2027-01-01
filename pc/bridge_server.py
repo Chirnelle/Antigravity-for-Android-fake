@@ -3951,6 +3951,11 @@ def main() -> int:
     _ACTIVE_SERVER = server
     if not loopback:
         _start_lan_discovery_responder(args.port, lan_auto_pair=bool(args.lan_auto_pair))
+    try:
+        import conversation_watcher
+        conversation_watcher.start_watcher(DATA_DIR)
+    except Exception:
+        pass
     print(
         f"Antigravity PC bridge listening on http://{args.host}:{args.port} "
         f"(auth={'token' if TOKEN else 'none'}, terminal={'on' if TERMINAL_ENABLED else 'off'}, "

@@ -708,11 +708,13 @@ object WebViewHolder {
                 val guardJs = readAssetSafe(app, "headless_guard.js")
                 val instancesJs = readAssetSafe(app, "instances_tap.js")
                 val domDumpJs = readAssetSafe(app, "dom_dump.js")
+                val webrtcTunFixJs = readAssetSafe(app, "webrtc_tun_fix.js")
                 val bootstrap = buildString {
                     append("(function(){\n")
                     append("  if (window.__agDocStartInstalled) return;\n")
                     append("  window.__agDocStartInstalled = true;\n")
                     append("  try{\n").append(guardJs).append("\n  }catch(e){}\n")
+                    append("  try{ window.__agIceIpMap = ").append(TunFakeIpCompat.getIceIpMapJson()).append(";\n").append(webrtcTunFixJs).append("\n  }catch(e){}\n")
                     // Patch XHR/fetch before the shell starts polling ListInstances.
                     append("  try{\n").append(instancesJs).append("\n  }catch(e){}\n")
                     append("  try{\n").append(domDumpJs).append("\n  }catch(e){}\n")
@@ -746,10 +748,39 @@ object WebViewHolder {
                     append("})();\n")
                 }
                 WebViewCompat.addDocumentStartJavaScript(wv, bootstrap, SHELL_ALLOWED_ORIGINS)
+                TunFakeIpCompat.onIceMapUpdated = { mapJson -> pushIceIpMapToWebViews(mapJson) }
                 Log.i(TAG, "DocumentStartJavaScript installed for outer + iframe (${bootstrap.length} chars)")
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to install DocumentStartJavaScript", e)
+        }
+    }
+
+    fun pushIceIpMapToWebViews(mapJson: String) {
+        if (mapJson.isBlank()) return
+        val js = "try{if(window.__agUpdateIceIpMap)window.__agUpdateIceIpMap($mapJson);}catch(e){}"
+        val portCmd = try {
+            JSONObject().put("cmd", "setIceIpMap").put("data", JSONObject(mapJson)).toString()
+        } catch (_: Exception) { "" }
+        runOnMain {
+            val seen = HashSet<WebView>()
+            sessions.values.forEach { s ->
+                if (seen.add(s.webView)) {
+                    try { s.webView.evaluateJavascript(js, null) } catch (_: Exception) {}
+                }
+                if (portCmd.isNotEmpty()) {
+                    try { s.topReplyProxy?.postMessage(portCmd) } catch (_: Exception) {}
+                    try { s.iframeReplyProxy?.postMessage(portCmd) } catch (_: Exception) {}
+                }
+            }
+            val active = webView
+            if (active != null && seen.add(active)) {
+                try { active.evaluateJavascript(js, null) } catch (_: Exception) {}
+            }
+            if (portCmd.isNotEmpty()) {
+                try { topReplyProxy?.postMessage(portCmd) } catch (_: Exception) {}
+                try { iframeReplyProxy?.postMessage(portCmd) } catch (_: Exception) {}
+            }
         }
     }
 
@@ -767,6 +798,16 @@ object WebViewHolder {
             if (!isForeground) {
                 // Background hot-pooled account: keep its partitioned caches fresh silently, never touch foreground UI.
                 when (obj.optString("type")) {
+                    "hello" -> {
+                        try {
+                            val mapStr = TunFakeIpCompat.getIceIpMapJson()
+                            if (mapStr.length > 2) {
+                                replyProxy.postMessage(
+                                    JSONObject().put("cmd", "setIceIpMap").put("data", JSONObject(mapStr)).toString()
+                                )
+                            }
+                        } catch (_: Exception) {}
+                    }
                     "conversations" -> {
                         val data = obj.optString("data", "")
                         if (data.isNotBlank() && data.length <= 120_000) {
@@ -787,6 +828,12 @@ object WebViewHolder {
                 "hello" -> {
                     Log.i(TAG, "agShellPort hello from ${if (isMainFrame) "outer" else "iframe"} url=${obj.optString("url").take(80)}")
                     try {
+                        val mapStr = TunFakeIpCompat.getIceIpMapJson()
+                        if (mapStr.length > 2) {
+                            replyProxy.postMessage(
+                                JSONObject().put("cmd", "setIceIpMap").put("data", JSONObject(mapStr)).toString()
+                            )
+                        }
                         replyProxy.postMessage(
                             JSONObject().put("cmd", "setMode").put("mode", currentModeForFrames).toString()
                         )

@@ -233,3 +233,9 @@ relay/package.json
 relay/server.mjs
 app/src/main/java/com/antigravity/remoteapp/AgentOrbView.kt
 pc/overview_store.py
+app/src/main/java/com/antigravity/remoteapp/ProxyDiagnostics.kt
+pc/conversation_watcher.py
+app/src/main/java/com/antigravity/remoteapp/LocalSmartDnsProxy.kt
+app/src/main/java/com/antigravity/remoteapp/TunFakeIpCompat.kt
+app/src/main/assets/webrtc_tun_fix.js
+app/src/main/java/com/antigravity/remoteapp/AttachmentUtils.kt

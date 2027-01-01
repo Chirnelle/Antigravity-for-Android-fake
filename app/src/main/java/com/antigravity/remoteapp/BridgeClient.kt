@@ -54,7 +54,7 @@ object BridgeClient {
 
     fun isConfigured(context: Context): Boolean {
         return try {
-            normalizeBaseUrl(AppPrefs.bridgeUrl(context), AppPrefs.isAllowPrivateHttp(context))
+            normalizeBaseUrl(activeBridgeBaseUrl(context), AppPrefs.isAllowPrivateHttp(context))
             AppPrefs.bridgeToken(context).isNotEmpty()
         } catch (e: Exception) {
             false
@@ -159,7 +159,7 @@ object BridgeClient {
         val base: String
         val token: String
         try {
-            base = normalizeBaseUrl(AppPrefs.bridgeUrl(app), AppPrefs.isAllowPrivateHttp(app))
+            base = normalizeBaseUrl(activeBridgeBaseUrl(app), AppPrefs.isAllowPrivateHttp(app))
             token = requireToken(app)
         } catch (e: BridgeException) {
             mainHandler.post { onResult(errorJson(id, e.code)) }
@@ -483,7 +483,7 @@ object BridgeClient {
         val base: String
         val token: String
         try {
-            base = normalizeBaseUrl(AppPrefs.bridgeUrl(app), AppPrefs.isAllowPrivateHttp(app))
+            base = normalizeBaseUrl(activeBridgeBaseUrl(app), AppPrefs.isAllowPrivateHttp(app))
             token = requireToken(app)
         } catch (e: BridgeException) {
             mainHandler.post { callback(errorJson("", e.code)) }
@@ -600,7 +600,7 @@ object BridgeClient {
         readTimeoutMs: Int = 20_000
     ): ByteArray {
         val app = context.applicationContext
-        val base = normalizeBaseUrl(AppPrefs.bridgeUrl(app), AppPrefs.isAllowPrivateHttp(app))
+        val base = normalizeBaseUrl(activeBridgeBaseUrl(app), AppPrefs.isAllowPrivateHttp(app))
         val token = requireToken(app)
         assertCleartextHostAllowed(base)
         val query = LinkedHashMap<String, String>()
@@ -608,7 +608,7 @@ object BridgeClient {
         if (cwd.isNotBlank()) query["cwd"] = cwd
         if (!conversationId.isNullOrBlank()) query["conversation_id"] = conversationId
         val urlString = buildUrl(base, "/file/read", query)
-        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+        val conn = LocalSmartDnsProxy.openSmartHttpConnection(urlString).apply {
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = readTimeoutMs
             requestMethod = "GET"
@@ -729,12 +729,12 @@ object BridgeClient {
         onError: (BridgeException) -> Unit
     ): Closeable {
         val app = context.applicationContext
-        val base = normalizeBaseUrl(AppPrefs.bridgeUrl(app), AppPrefs.isAllowPrivateHttp(app))
+        val base = normalizeBaseUrl(activeBridgeBaseUrl(app), AppPrefs.isAllowPrivateHttp(app))
         val token = requireToken(app)
         assertCleartextHostAllowed(base)
         val query = mapOf("session_id" to sessionId, "since" to since.toString())
         val urlString = buildUrl(base, "/terminal/stream", query)
-        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+        val conn = LocalSmartDnsProxy.openSmartHttpConnection(urlString).apply {
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = SSE_READ_TIMEOUT_MS
             requestMethod = "GET"
@@ -810,7 +810,7 @@ object BridgeClient {
         readTimeoutMs: Int
     ): JSONObject {
         val app = context.applicationContext
-        val base = normalizeBaseUrl(AppPrefs.bridgeUrl(app), AppPrefs.isAllowPrivateHttp(app))
+        val base = normalizeBaseUrl(activeBridgeBaseUrl(app), AppPrefs.isAllowPrivateHttp(app))
         val token = requireToken(app)
         // Read-only GETs are retried once: after a Wi-Fi/cellular switch the first request
         // often reuses a dead pooled socket and fails instantly.
@@ -830,7 +830,29 @@ object BridgeClient {
                 last = BridgeException("offline", e.javaClass.simpleName)
             }
             if (i + 1 < attempts) {
-                try { Thread.sleep(300L + kotlin.random.Random.nextLong(0L, 300L)) } catch (_: InterruptedException) { break }
+                try { Thread.sleep(250L + kotlin.random.Random.nextLong(0L, 250L)) } catch (_: InterruptedException) { break }
+            }
+        }
+        // Instant candidate failover across remembered LAN & Cloudflare Tunnel endpoints before declaring offline!
+        val allowPriv = AppPrefs.isAllowPrivateHttp(app)
+        val alternates = listOf(AppPrefs.bridgeLanUrl(app), AppPrefs.bridgeTunnelUrl(app))
+            .mapNotNull { raw -> runCatching { normalizeBaseUrl(raw, allowPriv) }.getOrNull() }
+            .distinct()
+            .filter { it.isNotBlank() && !it.equals(base, ignoreCase = true) }
+        for (altBase in alternates) {
+            try {
+                val result = requestJson(altBase, token, method, path, query, body, readTimeoutMs)
+                AppPrefs.saveBridgeUrl(app, altBase)
+                consecutiveOffline.set(0)
+                Log.i("AG_CONN", "BridgeClient instant failover succeeded: $base -> $altBase")
+                return result
+            } catch (e: BridgeException) {
+                if (e.code == "unauthorized" || e.code == "unsupported" || e.code == "busy") {
+                    AppPrefs.saveBridgeUrl(app, altBase)
+                    consecutiveOffline.set(0)
+                    throw e
+                }
+            } catch (_: Exception) {
             }
         }
         onOfflineFailure(app)
@@ -881,7 +903,7 @@ object BridgeClient {
     ): JSONObject {
         assertCleartextHostAllowed(base)
         val urlString = buildUrl(base, path, query)
-        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+        val conn = LocalSmartDnsProxy.openSmartHttpConnection(urlString).apply {
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             requestMethod = method

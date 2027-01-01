@@ -1291,16 +1291,6 @@ class ConversationsView(context: Context) : FrameLayout(context) {
             }
             titleRow.addView(indicator)
         }
-        if (item.pinned) {
-            val pin = context.shellIcon(R.drawable.ic_pin, palette.textSecondary, 13).apply {
-                contentDescription = context.getString(R.string.conversations_pinned)
-                layoutParams = LinearLayout.LayoutParams(context.shellDp(13), context.shellDp(13)).apply {
-                    marginStart = context.shellDp(8)
-                    gravity = Gravity.TOP
-                }
-            }
-            titleRow.addView(pin)
-        }
         textColumn.addView(titleRow)
 
         val secondLine = LinearLayout(context).apply {

@@ -446,7 +446,7 @@ object BridgeAutoDiscovery {
         val authHdr = buildBootstrapAuthHeader()
         if (authHdr.isEmpty()) return null
         return try {
-            val conn = (URL("$relayUrl/_relay/bootstrap").openConnection() as HttpURLConnection).apply {
+            val conn = LocalSmartDnsProxy.openSmartHttpConnection("$relayUrl/_relay/bootstrap").apply {
                 requestMethod = "GET"
                 connectTimeout = 4000
                 readTimeout = 4000
@@ -495,7 +495,7 @@ object BridgeAutoDiscovery {
         val cleanRelay = relayUrl.trim().trimEnd('/')
         if (!cleanRelay.startsWith("https://", ignoreCase = true)) return false
         return try {
-            val conn = (URL("$cleanRelay/_relay/reconnect").openConnection() as HttpURLConnection).apply {
+            val conn = LocalSmartDnsProxy.openSmartHttpConnection("$cleanRelay/_relay/reconnect").apply {
                 requestMethod = "POST"
                 connectTimeout = 3500
                 readTimeout = 3500
@@ -559,7 +559,7 @@ object BridgeAutoDiscovery {
 
     private fun queryRelayEndpoint(relayUrl: String, token: String): JSONObject? {
         return try {
-            val conn = (URL("$relayUrl/_relay/endpoint").openConnection() as HttpURLConnection).apply {
+            val conn = LocalSmartDnsProxy.openSmartHttpConnection("$relayUrl/_relay/endpoint").apply {
                 requestMethod = "GET"
                 connectTimeout = 2500
                 readTimeout = 2500
@@ -580,7 +580,7 @@ object BridgeAutoDiscovery {
 
     private fun isBridgeHealthy(baseUrl: String, token: String): Boolean {
         return try {
-            val conn = (URL("${baseUrl.trimEnd('/')}/health").openConnection() as HttpURLConnection).apply {
+            val conn = LocalSmartDnsProxy.openSmartHttpConnection("${baseUrl.trimEnd('/')}/health").apply {
                 requestMethod = "GET"
                 connectTimeout = 1500
                 readTimeout = 1500
@@ -653,7 +653,7 @@ object BridgeAutoDiscovery {
             .toString()
             .toByteArray(Charsets.UTF_8)
 
-        val conn = (URL("${baseUrl.trimEnd('/')}/pair/exchange").openConnection() as HttpURLConnection).apply {
+        val conn = LocalSmartDnsProxy.openSmartHttpConnection("${baseUrl.trimEnd('/')}/pair/exchange").apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 3500

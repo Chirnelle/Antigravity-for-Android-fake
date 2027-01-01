@@ -174,7 +174,7 @@ class PushService : FirebaseMessagingService() {
                             android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
                         )
                     }
-                val conn = (URL("$cleanUrl/identity/challenge?nonce=$nonce").openConnection() as HttpURLConnection).apply {
+                val conn = LocalSmartDnsProxy.openSmartHttpConnection("$cleanUrl/identity/challenge?nonce=$nonce").apply {
                     requestMethod = "GET"
                     connectTimeout = 5000
                     readTimeout = 5000

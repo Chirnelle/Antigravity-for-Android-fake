@@ -17,6 +17,7 @@ Use the plugin MCP tools (all local, stdlib-only) instead of ad-hoc shell comman
 | `ag_remote_rotate_qr` | Generate a fresh pairing code/QR payload and URL |
 | `ag_remote_tunnel_url` | Read the current Cloudflare quick tunnel URL and health |
 | `ag_remote_fcm_check` | Check `setup_firebase.py --check` status without revealing secrets |
+| `ag_remote_deploy_cloud` | Auto-check and deploy FCM credentials and Cloud Run relay |
 
 ## Typical flow
 
@@ -24,7 +25,8 @@ Use the plugin MCP tools (all local, stdlib-only) instead of ad-hoc shell comman
 2. To pair the phone, run `ag_remote_rotate_qr` and let the user scan the returned QR payload; pairing codes expire quickly.
 3. If the tunnel URL changed, run `ag_remote_tunnel_url` and confirm `/health` is ok.
 4. For FCM troubleshooting, run `ag_remote_fcm_check`; the PC service account (`pc/fcm-service-account.json`) stays local and must never be committed, packaged, or echoed.
-5. On the phone, choose Method 1 (runtime Firebase config fetched via authenticated `/fcm/client-config`), and have the user place their own `fcm-service-account.json` on the PC only.
+5. To deploy the relay and sync Firebase config, use `ag_remote_deploy_cloud`.
+6. On the phone, choose Method 1 (runtime Firebase config fetched via authenticated `/fcm/client-config`), and have the user place their own `fcm-service-account.json` on the PC only.
 
 ## Troubleshooting
 

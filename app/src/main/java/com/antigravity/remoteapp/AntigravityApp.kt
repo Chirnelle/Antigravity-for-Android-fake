@@ -46,6 +46,7 @@ class AntigravityApp : Application() {
 
         // Lightweight mode deliberately defers WebView creation until the user opens the app,
         // keeping idle memory/battery cost close to a normal IM app.
+        TunFakeIpCompat.evaluateAsync(this)
         if (AppPrefs.isLightweight(this)) {
             Log.d(TAG, "Lightweight keepalive enabled: deferring WebView init")
         } else {

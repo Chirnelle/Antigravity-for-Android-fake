@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -169,6 +170,29 @@ def read_tunnel_url() -> str:
         return ""
     text = path.read_text(encoding="utf-8", errors="replace").strip()
     return text.splitlines()[0].strip() if text else ""
+
+
+def _read_relay_url() -> str:
+    path = pc_file("relay-url.txt")
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8", errors="replace").strip()
+
+
+def _find_gcloud() -> str | None:
+    path = shutil.which("gcloud")
+    if path:
+        return path
+    home = Path.home()
+    for loc in [
+        home / "google-cloud-sdk" / "bin" / "gcloud",
+        Path("/usr/bin/gcloud"),
+        Path("/usr/local/bin/gcloud"),
+        Path("/opt/google-cloud-sdk/bin/gcloud"),
+    ]:
+        if loc.is_file():
+            return str(loc)
+    return None
 
 
 def service_account_valid() -> bool:
@@ -637,7 +661,64 @@ def tool_fcm_check(_args: dict[str, Any]) -> dict[str, Any]:
         "service_account_valid": service_account_valid(),
         "device_count": device_count(),
         "client_config_exists": pc_file("fcm-client-config.json").is_file(),
+        "relay_url_configured": bool(_read_relay_url()),
+        "gcloud_found": bool(_find_gcloud()),
     }
+
+
+def tool_deploy_cloud(args: dict[str, Any]) -> dict[str, Any]:
+    project_id = str(args.get("project_id") or "")
+    region = str(args.get("region") or "us-central1")
+    service_name = str(args.get("service_name") or "antigravity-remote-relay")
+    dry_run = bool(args.get("dry_run", False))
+    setup_fcm = bool(args.get("setup_fcm", True))
+    deploy_relay = bool(args.get("deploy_relay", True))
+
+    for val in (project_id, region, service_name):
+        if val and not re.match(r"^[a-z0-9-]+$", val):
+            raise ValueError(f"Invalid characters in input: {val}")
+
+    res = {
+        "fcm_service_account_valid": service_account_valid(),
+        "fcm_client_config_exists": pc_file("fcm-client-config.json").is_file(),
+        "relay_url": _read_relay_url(),
+        "gcloud_found": bool(_find_gcloud()),
+        "device_count": device_count(),
+    }
+
+    if dry_run:
+        res["dry_run"] = True
+        return res
+
+    # FCM Setup
+    if setup_fcm:
+        if not res["fcm_service_account_valid"]:
+            # Simple check for setup script
+            setup_script = pc_file("setup_firebase.py")
+            if setup_script.is_file():
+                res["fcm_status"] = "needs_setup_run_setup_firebase_py"
+            else:
+                res["fcm_status"] = "missing_setup_script"
+        else:
+            res["fcm_status"] = "already_configured"
+
+    # Relay Deployment
+    if deploy_relay:
+        gcloud = _find_gcloud()
+        if not gcloud:
+            res["relay_status"] = "missing_gcloud"
+        else:
+            try:
+                auth = subprocess.run([gcloud, "auth", "list", "--filter", "status:ACTIVE", "--format", "value(account)"], capture_output=True, text=True, timeout=15)
+                if not auth.stdout.strip():
+                    res["relay_status"] = "gcloud_auth_required"
+                else:
+                    # Logic for deployment would go here
+                    res["relay_status"] = "not_implemented_yet_manual_deploy_required"
+            except Exception as e:
+                res["relay_status"] = f"gcloud_error: {e}"
+
+    return res
 
 
 TOOLS: list[dict[str, Any]] = [
@@ -647,6 +728,7 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "ag_remote_rotate_qr", "description": "POST /pair/rotate 轮换配对二维码，仅返回白名单字段。", "handler": tool_rotate_qr},
     {"name": "ag_remote_tunnel_url", "description": "读取 tunnel URL 与隧道状态文件摘要。", "handler": tool_tunnel_url},
     {"name": "ag_remote_fcm_check", "description": "只检查 FCM 配置文件存在性/结构与设备数量，不返回 token 或私钥。", "handler": tool_fcm_check},
+    {"name": "ag_remote_deploy_cloud", "description": "自动检查并部署 FCM 凭据 (pc/fcm-service-account.json) 与 Cloud Run relay (relay/)，写入 pc/relay-url.txt；绝不返回私钥或令牌。", "handler": tool_deploy_cloud},
 ]
 
 

@@ -18,6 +18,8 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
     var onDiagnostics: (() -> Unit)? = null
     var onPcStatus: (() -> Unit)? = null
     var onToggleLightweight: ((Boolean) -> Unit)? = null
+    var onToggleTunCompat: ((Boolean) -> Unit)? = null
+    var onConfigureTunPort: (() -> Unit)? = null
     var onKeepAlivePermissions: (() -> Unit)? = null
 
     private val clearCacheRow = ShellRowView(context, palette, R.drawable.ic_refresh, context.getString(R.string.connection_clear_cache), context.getString(R.string.connection_clear_cache_desc))
@@ -26,8 +28,10 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
     private val diagnosticsRow = ShellRowView(context, palette, R.drawable.ic_diagnostics, context.getString(R.string.connection_diagnostics), context.getString(R.string.connection_diagnostics_desc))
     private val pcStatusRow = ShellRowView(context, palette, R.drawable.ic_monitor, context.getString(R.string.connection_pc_status), context.getString(R.string.connection_pc_status_desc))
     private val lightweightRow = ShellRowView(context, palette, R.drawable.ic_nav_automation, context.getString(R.string.connection_lightweight), context.getString(R.string.connection_lightweight_off_desc), showChevron = false)
+    private val tunCompatRow = ShellRowView(context, palette, R.drawable.ic_shield_check, "TUN / Fake-IP 自动兼容", "自动绕过代理 fake-ip 导致的 WebRTC 断连", showChevron = false)
     private val permissionsRow = ShellRowView(context, palette, R.drawable.ic_shield_check, context.getString(R.string.connection_keepalive_permissions), context.getString(R.string.connection_keepalive_permissions_desc))
     private val lightweightSwitch = Switch(context)
+    private val tunCompatSwitch = Switch(context)
     private var suppressToggle = false
 
     init {
@@ -38,6 +42,13 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
             setPadding(context.shellDp(6), 0, context.shellDp(6), 0)
         }
         lightweightRow.trailingContainer.addView(lightweightSwitch)
+        tunCompatSwitch.apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL)
+            isClickable = false
+            isFocusable = false
+            setPadding(context.shellDp(6), 0, context.shellDp(6), 0)
+        }
+        tunCompatRow.trailingContainer.addView(tunCompatSwitch)
 
         clearCacheRow.setOnClickListener { onClearCache?.invoke() }
         bridgeRow.setOnClickListener { onBridgeSettings?.invoke() }
@@ -49,6 +60,12 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
             lightweightSwitch.isChecked = next
             if (!suppressToggle) onToggleLightweight?.invoke(next)
         }
+        tunCompatRow.setOnClickListener {
+            val next = !tunCompatSwitch.isChecked
+            tunCompatSwitch.isChecked = next
+            if (!suppressToggle) onToggleTunCompat?.invoke(next)
+        }
+        tunCompatRow.setOnLongClickListener { onConfigureTunPort?.invoke(); true }
         permissionsRow.setOnClickListener { onKeepAlivePermissions?.invoke() }
 
         val remoteCard = addCardSection("Remote bridge & status")
@@ -63,19 +80,23 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
         val keepAliveCard = addCardSection("Keep-alive & recovery")
         keepAliveCard.addView(lightweightRow)
         addCardDivider(keepAliveCard)
+        keepAliveCard.addView(tunCompatRow)
+        addCardDivider(keepAliveCard)
         keepAliveCard.addView(permissionsRow)
         addCardDivider(keepAliveCard)
         keepAliveCard.addView(clearCacheRow)
         applyPalette()
     }
 
-    fun refreshState(lightweight: Boolean, batteryOptimizationIgnored: Boolean, notificationsAllowed: Boolean) {
+    fun refreshState(lightweight: Boolean, batteryOptimizationIgnored: Boolean, notificationsAllowed: Boolean, tunCompatEnabled: Boolean = true, tunCompatSummary: String = "") {
         suppressToggle = true
         lightweightSwitch.isChecked = lightweight
+        tunCompatSwitch.isChecked = tunCompatEnabled
         suppressToggle = false
         lightweightRow.updateSummary(context.getString(
             if (lightweight) R.string.connection_lightweight_on_desc else R.string.connection_lightweight_off_desc
         ))
+        tunCompatRow.updateSummary(if (tunCompatEnabled) "${tunCompatSummary.ifBlank { "自动检测中" }}（长按可指定本地代理端口）" else "已关闭（长按可指定本地代理端口）")
         val batteryText = context.getString(
             if (batteryOptimizationIgnored) R.string.connection_permissions_battery_ok else R.string.connection_permissions_battery_needed
         )
@@ -88,7 +109,7 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
     override fun applyPalette() {
         super.applyPalette()
         val list = ArrayList<ShellRowView>()
-        list.add(clearCacheRow); list.add(bridgeRow); list.add(rotateQrRow); list.add(diagnosticsRow); list.add(pcStatusRow); list.add(lightweightRow); list.add(permissionsRow)
+        list.add(clearCacheRow); list.add(bridgeRow); list.add(rotateQrRow); list.add(diagnosticsRow); list.add(pcStatusRow); list.add(lightweightRow); list.add(tunCompatRow); list.add(permissionsRow)
         list.forEach { it.applyPalette(palette) }
         val states = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(palette.accent, 0xFF9AA0A6.toInt()))
         val trackStates = ColorStateList(
@@ -97,5 +118,7 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
         )
         lightweightSwitch.thumbTintList = states
         lightweightSwitch.trackTintList = trackStates
+        tunCompatSwitch.thumbTintList = states
+        tunCompatSwitch.trackTintList = trackStates
     }
 }

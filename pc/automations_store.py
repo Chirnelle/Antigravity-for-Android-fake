@@ -313,6 +313,26 @@ def toggle_automation(body: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "id": sid, "enabled": enabled}
 
 
+def _notify_automation_started(sid: str, label: str = "") -> None:
+    def _worker() -> None:
+        try:
+            import fcm_push
+            fcm_push.push(
+                title="Automation started",
+                body=(f"Started: {label}" if label else f"Automation {sid} started"),
+                using_pc=False,
+                deep_link="",
+                session_id=sid,
+                event_type="automation_start",
+            )
+        except Exception:
+            pass
+    try:
+        threading.Thread(target=_worker, name="auto-start-notify", daemon=True).start()
+    except Exception:
+        pass
+
+
 def run_automation_now(body: dict[str, Any]) -> dict[str, Any]:
     sid = str(body.get("id") or "").strip()
     if not VALID_ID_RE.match(sid):
@@ -320,6 +340,13 @@ def run_automation_now(body: dict[str, Any]) -> dict[str, Any]:
     cfg_file = SIDECARS_DIR / sid / "sidecar.json"
     if not cfg_file.is_file():
         return {"ok": False, "error": "not_found"}
+
+    try:
+        _cfg_preview = json.loads(cfg_file.read_text(encoding="utf-8"))
+        _auto_label = str(_cfg_preview.get("name") or _cfg_preview.get("displayName") or sid)
+    except Exception:
+        _auto_label = sid
+    _notify_automation_started(sid, _auto_label)
 
     now_ms = int(time.time() * 1000)
     log_dir = LOGS_ROOT / sid / "logs"

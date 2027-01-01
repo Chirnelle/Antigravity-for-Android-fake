@@ -42,8 +42,8 @@ android {
         applicationId = "com.antigravity.remoteapp"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.3.3"
+        versionCode = 9
+        versionName = "0.3.4"
         buildConfigField("String", "BOOTSTRAP_RELAY_URL", "\"${localPropEscaped("BOOTSTRAP_RELAY_URL")}\"")
         buildConfigField("String", "BOOTSTRAP_KEY", "\"${localPropEscaped("BOOTSTRAP_KEY")}\"")
     }

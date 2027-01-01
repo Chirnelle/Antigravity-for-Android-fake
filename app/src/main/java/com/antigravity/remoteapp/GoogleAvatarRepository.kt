@@ -105,7 +105,7 @@ internal object GoogleAvatarRepository {
         var conn: HttpURLConnection? = null
         var delivered = false
         try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            conn = LocalSmartDnsProxy.openSmartHttpConnection(url).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 instanceFollowRedirects = true

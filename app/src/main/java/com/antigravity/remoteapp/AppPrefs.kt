@@ -32,10 +32,13 @@ object AppPrefs {
     const val KEY_SNAPSHOT_PREVIEW_ENABLED = "snapshot_preview_enabled"
     const val KEY_LAST_OFFICIAL_URL = "last_official_url"
     const val KEY_PERMISSION_ONBOARDED = "permission_onboarding_done"
+    const val KEY_NOTIF_PERMISSION_PROMPTED = "notification_permission_prompted"
     const val KEY_WEB_MODELS_CACHE = "web_models_cache"
     const val KEY_WEB_MODELS_AT = "web_models_at"
     const val KEY_NATIVE_MODELS_CACHE = "native_models_cache"
     const val KEY_NATIVE_MODELS_AT = "native_models_at"
+    const val KEY_TUN_COMPAT_ENABLED = "tun_fakeip_compat_enabled"
+    const val KEY_TUN_LOCAL_PROXY_PORT = "tun_local_proxy_port"
 
     private const val TAG = "AppPrefs"
 
@@ -50,6 +53,20 @@ object AppPrefs {
 
     fun isSnapshotPreviewEnabled(context: Context): Boolean =
         get(context).getBoolean(KEY_SNAPSHOT_PREVIEW_ENABLED, true)
+
+    fun isTunCompatEnabled(context: Context): Boolean =
+        get(context).getBoolean(KEY_TUN_COMPAT_ENABLED, true)
+
+    fun setTunCompatEnabled(context: Context, enabled: Boolean) {
+        get(context).edit().putBoolean(KEY_TUN_COMPAT_ENABLED, enabled).apply()
+    }
+
+    fun tunLocalProxyPort(context: Context): Int =
+        get(context).getInt(KEY_TUN_LOCAL_PROXY_PORT, 0)
+
+    fun setTunLocalProxyPort(context: Context, port: Int) {
+        get(context).edit().putInt(KEY_TUN_LOCAL_PROXY_PORT, port.coerceIn(0, 65535)).apply()
+    }
 
     private fun accountBridgeUrlKey(accountId: String): String = "acct_${accountId}_bridge_url"
     private fun accountBridgeTokenEncKey(accountId: String): String = "acct_${accountId}_bridge_token_enc"
@@ -251,6 +268,13 @@ object AppPrefs {
 
     fun markPermissionOnboardingDone(context: Context) {
         get(context).edit().putBoolean(KEY_PERMISSION_ONBOARDED, true).apply()
+    }
+
+    fun isNotificationPermissionPrompted(context: Context): Boolean =
+        get(context).getBoolean(KEY_NOTIF_PERMISSION_PROMPTED, false)
+
+    fun markNotificationPermissionPrompted(context: Context) {
+        get(context).edit().putBoolean(KEY_NOTIF_PERMISSION_PROMPTED, true).apply()
     }
 
     // ---- Quiet hours & muted sessions (notification enhancements) ----------

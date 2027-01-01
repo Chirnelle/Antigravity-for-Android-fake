@@ -147,9 +147,9 @@ object PreloadCacheStore {
             val raw = ShellCache.conversationsJson(app)
             if (raw.isBlank()) return
             val arr: JSONArray = if (raw.trim().startsWith("[")) JSONArray(raw) else JSONObject(raw).optJSONArray("items") ?: JSONArray()
+            val candidates = ArrayList<Pair<String, JSONObject>>()
             val seen = HashSet<String>()
             for (i in 0 until arr.length()) {
-                if (items.size >= MAX_PRELOAD_CONVERSATIONS) break
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("id", o.optString("conversationId", "")).trim()
                 val url = o.optString("url", "").trim()
@@ -157,7 +157,28 @@ object PreloadCacheStore {
                 if (keySource.isEmpty()) continue
                 val norm = normalizeConversationKey(keySource)
                 if (norm.isEmpty() || !seen.add(norm)) continue
-                items.add(keySource to o)
+                candidates.add(keySource to o)
+            }
+            // Priority: 1) recently finished (!running) by updatedAt desc, 2) pinned, 3) remaining.
+            val sorted = candidates.sortedWith(
+                compareBy<Pair<String, JSONObject>>(
+                    { pair ->
+                        val o = pair.second
+                        val running = o.optBoolean("running", false)
+                        val pinned = o.optBoolean("pinned", false)
+                        when {
+                            !running && o.optLong("updatedAt", 0L) > 0L -> 0
+                            pinned -> 1
+                            !running -> 2
+                            else -> 3
+                        }
+                    },
+                    { pair -> -pair.second.optLong("updatedAt", 0L) }
+                )
+            )
+            for (entry in sorted) {
+                if (items.size >= MAX_PRELOAD_CONVERSATIONS) break
+                items.add(entry)
             }
         } catch (_: Exception) {
             return

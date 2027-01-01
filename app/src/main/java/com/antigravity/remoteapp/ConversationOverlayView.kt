@@ -1,13 +1,18 @@
 package com.antigravity.remoteapp
 
 import android.animation.ValueAnimator
+import android.app.Dialog
+import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -26,12 +31,15 @@ import android.view.animation.LinearInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.widget.AppCompatEditText
+import androidx.core.view.ViewCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -52,6 +60,16 @@ fun isPlaceholderNoise(text: String?, lastPlaceholder: String?): Boolean {
     if (last.isNotEmpty() && trimmed.equals(last, ignoreCase = true)) return true
     return PLACEHOLDER_NOISE_REGEX.matches(trimmed)
 }
+
+/** One entry in the composer attachment strip (image thumbnail or plain file chip). */
+data class ComposerAttachmentItem(
+    val id: String,
+    val name: String,
+    val mime: String,
+    val isImage: Boolean,
+    val thumbnail: Bitmap? = null,
+    val fullImageBytes: ByteArray? = null
+)
 
 /**
  * Faithful native clone of the official Antigravity conversation page.
@@ -85,8 +103,11 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         fun onInterruptQueued(id: String) {}
         fun onRemoveQueued(id: String) {}
         fun onClearAttachments() {}
+        fun onRemoveAttachment(index: Int) { onClearAttachments() }
         /** Ask the page what the official / or @ menu lists for this token (see shell_ui.js composerMenuQuery). */
         fun onComposerMenuQuery(requestId: String, trigger: String, category: String, query: String) {}
+        /** REQ-017: clipboard / IME image paste yields content URIs to attach. */
+        fun onAttachImageUris(uris: List<Uri>) {}
     }
 
     interface MaskActionListener {
@@ -135,8 +156,15 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
     private val editingBanner: LinearLayout
     private val editingBannerText: TextView
     private val attachmentRow: LinearLayout
+    private val attachmentScroll: HorizontalScrollView
+    private val attachmentStrip: LinearLayout
     private val attachmentText: TextView
+    private var attachedItems: List<ComposerAttachmentItem> = emptyList()
+    private var attachmentLoading: Boolean = false
     private val editor: EditText
+    /** REQ-017 paste dedupe: last dispatched URI key + uptime it fired at. */
+    private var lastPastedUriKey = ""
+    private var lastPastedAtMs = 0L
     private val contextPill: LinearLayout
     private val ringView: ContextRingView
     private val contextText: TextView
@@ -716,43 +744,64 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         composerCard.addView(editingBanner)
 
         attachmentRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = VERTICAL
             visibility = View.GONE
-            background = cvgRoundedBg(context, 0xFFF0F4F9.toInt(), 14f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 leftMargin = dp(10f)
                 rightMargin = dp(10f)
-                bottomMargin = dp(6f)
+                bottomMargin = dp(4f)
             }
-            setPadding(dp(12f), dp(7f), dp(6f), dp(7f))
+            setPadding(0, dp(4f), 0, 0)
+        }
+        attachmentStrip = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2f), dp(2f), dp(2f), dp(6f))
+        }
+        attachmentScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(attachmentStrip, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
         }
         attachmentText = TextView(context).apply {
-            applyConvType(13.5f, ConvStyle.TEXT, ConvStyle.typeface(context), 2.4f)
-            setTextColor(ConvStyle.TEXT_SOFT)
+            applyConvType(12.5f, ConvStyle.SECONDARY, ConvStyle.typeface(context), 1.6f)
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            visibility = View.GONE
+            setPadding(dp(4f), 0, dp(4f), dp(4f))
         }
-        val removeAttachmentBtn = TextView(context).apply {
-            text = "×"
-            textSize = 20f
-            setTextColor(ConvStyle.TEXT_SOFT)
-            gravity = Gravity.CENTER
-            background = cvgOvalRipple(context)
-            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(32f))
-            contentDescription = "Remove attachments"
-            setOnClickListener {
-                if (attachedCount > 0) listener?.onClearAttachments()
-            }
-        }
+        attachmentRow.addView(attachmentScroll)
         attachmentRow.addView(attachmentText)
-        attachmentRow.addView(removeAttachmentBtn)
         composerCard.addView(attachmentRow)
 
-        editor = EditText(context).apply {
+        editor = object : AppCompatEditText(context) {
+            override fun onTextContextMenuItem(id: Int): Boolean {
+                if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clip = runCatching { cm?.primaryClip }.getOrNull()
+                    val imageUris = AttachmentUtils.extractClipboardImageUris(clip) { uri ->
+                        runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                    }
+                    if (imageUris.isNotEmpty()) {
+                        dispatchPastedImageUris(imageUris)
+                        if (!AttachmentUtils.hasPlainTextContent(clip)) {
+                            return true
+                        }
+                    }
+                }
+                return super.onTextContextMenuItem(id)
+            }
+        }.apply {
             isFocusable = true
             isFocusableInTouchMode = true
             background = null
@@ -793,6 +842,19 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
                     false
                 }
             }
+        }
+        ViewCompat.setOnReceiveContentListener(editor, arrayOf("image/*")) { _, payload ->
+            val split = payload.partition { item -> item.uri != null }
+            val remaining = split.second
+            val clip = split.first?.clip
+            if (clip != null) {
+                val uris = LinkedHashSet<Uri>()
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                }
+                if (uris.isNotEmpty()) dispatchPastedImageUris(uris.toList())
+            }
+            remaining
         }
         composerCard.addView(editor)
         suggestions = ComposerSuggestionController(context, editor).also {
@@ -1986,20 +2048,244 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
     /** Live-only snapshot JSON (never a cached preview), safe to persist on exit. */
     fun currentLiveSnapshotJson(): String? = currentSnapshotJson()
 
-    fun setAttachedCount(count: Int, label: String? = null) {
-        attachedCount = count.coerceAtLeast(0)
-        if (label != null) attachedLabel = label.trim()
-        if (attachedCount == 0) attachedLabel = ""
-        attachmentRow.visibility = if (attachedCount > 0) View.VISIBLE else View.GONE
-        val txt = when {
-            attachedCount <= 0 -> ""
-            attachedCount == 1 && attachedLabel.isNotBlank() -> attachedLabel
-            attachedCount == 1 -> "1 attachment"
-            else -> "$attachedCount attachments"
+    /**
+     * Single funnel for pasted image URIs coming from both the clipboard context-menu path and
+     * the androidx `OnReceiveContentListener` path (IME / keyboard clipboard / drag).
+     * Identical URI lists dispatched within [PASTE_DEDUPE_MS] are collapsed.
+     */
+    private fun dispatchPastedImageUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val key = uris.joinToString("|") { it.toString() }
+        val now = SystemClock.uptimeMillis()
+        if (key == lastPastedUriKey && now - lastPastedAtMs < PASTE_DEDUPE_MS) return
+        lastPastedUriKey = key
+        lastPastedAtMs = now
+        listener?.onAttachImageUris(uris)
+    }
+
+    /**
+     * Renders the composer attachment strip: image thumbnails (tappable for a fullscreen
+     * lightbox preview) and plain file chips, each with a remove affordance.
+     */
+    fun setAttachments(items: List<ComposerAttachmentItem>) {
+        attachedItems = items.toList()
+        attachedCount = attachedItems.size
+        attachmentLoading = false
+        attachmentText.visibility = View.GONE
+        attachmentStrip.removeAllViews()
+        for ((idx, item) in attachedItems.withIndex()) {
+            if (item.isImage) {
+                val cell = FrameLayout(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(64f), dp(64f)).apply {
+                        marginEnd = dp(8f)
+                    }
+                }
+                val thumb = ImageView(context).apply {
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = cvgRoundedBg(context, 0xFFE2E8F0.toInt(), 12f)
+                    clipToOutline = true
+                    contentDescription = item.name
+                    item.thumbnail?.let { setImageBitmap(it) }
+                    setOnClickListener { showAttachmentImageLightbox(item.id) }
+                }
+                val remove = TextView(context).apply {
+                    layoutParams = FrameLayout.LayoutParams(
+                        dp(20f), dp(20f), Gravity.TOP or Gravity.END
+                    ).apply {
+                        topMargin = dp(3f)
+                        marginEnd = dp(3f)
+                    }
+                    text = "\u00D7"
+                    textSize = 13f
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    background = cvgRoundedBg(context, 0xB3000000.toInt(), 999f)
+                    setOnClickListener { listener?.onRemoveAttachment(idx) }
+                }
+                cell.addView(thumb)
+                cell.addView(remove)
+                attachmentStrip.addView(cell)
+            } else {
+                val chip = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(48f)
+                    ).apply { marginEnd = dp(8f) }
+                    background = cvgRoundedBg(context, 0xFFF0F4F9.toInt(), 12f)
+                    setPadding(dp(10f), dp(6f), dp(6f), dp(6f))
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val name = TextView(context).apply {
+                    text = item.name
+                    maxWidth = dp(130f)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    textSize = 13f
+                    setTextColor(0xFF0F172A.toInt())
+                }
+                val remove = TextView(context).apply {
+                    text = "\u00D7"
+                    textSize = 15f
+                    setTextColor(0xFF94A3B8.toInt())
+                    setPadding(dp(8f), 0, dp(4f), 0)
+                    setOnClickListener { listener?.onRemoveAttachment(idx) }
+                }
+                chip.addView(name)
+                chip.addView(remove)
+                attachmentStrip.addView(chip)
+            }
         }
-        attachmentText.text = txt
+        val hasItems = attachedItems.isNotEmpty()
+        attachmentScroll.visibility = if (hasItems) View.VISIBLE else View.GONE
+        attachmentRow.visibility = if (hasItems) View.VISIBLE else View.GONE
+        if (hasItems) attachmentScroll.post { attachmentScroll.fullScroll(View.FOCUS_RIGHT) }
         refreshComposerState()
     }
+
+    fun setAttachedCount(count: Int, label: String? = null, thumbnail: Bitmap? = null) {
+        attachedCount = count.coerceAtLeast(0)
+        if (attachedCount == 0) {
+            attachedItems = emptyList()
+            attachedLabel = ""
+            attachmentLoading = false
+            attachmentStrip.removeAllViews()
+            attachmentScroll.visibility = View.GONE
+            attachmentText.visibility = View.GONE
+            attachmentRow.visibility = View.GONE
+        } else if (attachedItems.isEmpty()) {
+            val txt = label?.trim()?.takeIf { it.isNotEmpty() }
+                ?: "$attachedCount attachments"
+            attachedLabel = txt
+            attachmentText.text = txt
+            attachmentText.visibility = View.VISIBLE
+            attachmentRow.visibility = View.VISIBLE
+        }
+        refreshComposerState()
+    }
+
+    fun setAttachmentLoading(message: String = "Attaching\u2026", thumbnail: Bitmap? = null) {
+        attachmentLoading = true
+        attachmentRow.visibility = View.VISIBLE
+        attachmentText.text = message
+        attachmentText.visibility = View.VISIBLE
+    }
+
+    /** Fullscreen preview for image attachments; decodes bytes sampled to <= 2048px. */
+    private fun showAttachmentImageLightbox(targetId: String) {
+        val images = attachedItems.filter { it.isImage }
+        if (images.isEmpty()) return
+        var currentIdx = images.indexOfFirst { it.id == targetId }.coerceAtLeast(0)
+        val dialog = Dialog(context, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val root = FrameLayout(context).apply { setBackgroundColor(0xEE000000.toInt()) }
+        val photo = ImageView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(12f), dp(64f), dp(12f), dp(72f))
+            setOnClickListener { dialog.dismiss() }
+        }
+        val title = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(16f)
+                marginStart = dp(16f)
+                marginEnd = dp(60f)
+            }
+        }
+        val close = TextView(context).apply {
+            text = "\u00D7"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = cvgRoundedBg(context, 0x66FFFFFF.toInt(), 999f)
+            layoutParams = FrameLayout.LayoutParams(
+                dp(36f), dp(36f), Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(10f)
+                marginEnd = dp(12f)
+            }
+            setOnClickListener { dialog.dismiss() }
+        }
+        root.addView(photo)
+        root.addView(title)
+        root.addView(close)
+        var owned: Bitmap? = null
+        fun clearOwned() {
+            owned?.let { if (!it.isRecycled) it.recycle() }
+            owned = null
+        }
+        fun render() {
+            val img = images[currentIdx]
+            clearOwned()
+            val decoded = img.fullImageBytes?.let { decodeAttachmentFullImage(it) }
+            owned = decoded
+            photo.setImageBitmap(decoded ?: img.thumbnail)
+            title.text = "${img.name}  (${currentIdx + 1}/${images.size})"
+        }
+        if (images.size > 1) {
+            val prev = TextView(context).apply {
+                text = "\u2039"
+                textSize = 30f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                background = cvgRoundedBg(context, 0x55FFFFFF.toInt(), 999f)
+                layoutParams = FrameLayout.LayoutParams(
+                    dp(52f), dp(52f), Gravity.BOTTOM or Gravity.START
+                ).apply {
+                    bottomMargin = dp(14f)
+                    marginStart = dp(16f)
+                }
+                setOnClickListener {
+                    currentIdx = (currentIdx - 1 + images.size) % images.size
+                    render()
+                }
+            }
+            val next = TextView(context).apply {
+                text = "\u203A"
+                textSize = 30f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                background = cvgRoundedBg(context, 0x55FFFFFF.toInt(), 999f)
+                layoutParams = FrameLayout.LayoutParams(
+                    dp(52f), dp(52f), Gravity.BOTTOM or Gravity.END
+                ).apply {
+                    bottomMargin = dp(14f)
+                    marginEnd = dp(16f)
+                }
+                setOnClickListener {
+                    currentIdx = (currentIdx + 1) % images.size
+                    render()
+                }
+            }
+            root.addView(prev)
+            root.addView(next)
+        }
+        dialog.setOnDismissListener { clearOwned() }
+        render()
+        dialog.setContentView(root)
+        dialog.show()
+    }
+
+    /** Decodes JPEG/PNG bytes with power-of-two sampling so the longest edge stays <= [maxDim]. */
+    private fun decodeAttachmentFullImage(bytes: ByteArray, maxDim: Int = 2048): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
+        if (longEdge <= 0) return@runCatching null
+        var sample = 1
+        while (longEdge / sample > maxDim) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }.getOrNull()
 
     fun hasAttachments(): Boolean = attachedCount > 0
 
@@ -3334,5 +3620,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
         private const val REVEAL_STEP_DELAY_MS = 130L
         private const val OLDER_PAGE_SIZE = 3
         private const val PULL_DAMPING = 0.52f
+        /** REQ-017 paste dedupe window for identical clipped URI lists. */
+        private const val PASTE_DEDUPE_MS = 500L
     }
 }
