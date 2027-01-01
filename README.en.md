@@ -65,6 +65,17 @@ An Android native shell + **Linux / Windows cross-platform** host bridge toolkit
 
 ---
 
+## 1.3 Advantages over the Official Android Remote Control
+
+The official Antigravity Mobile app (Google Play) pairs with the desktop over WebRTC and offers a task dashboard, approvals, and push notifications. This project is a personalized companion with these main advantages:
+
+- **Far better aesthetics**: a fully redesigned native UI — rounded cards, soft gradients, Gemini Sans typography, and a floating capsule bottom navigation, consistent across conversations, automations, plugins and terminal, clearly more polished than the official plain dashboard.
+- **A cat you can pet**: a pixel-art electronic cat (Meow) lives in the bottom navigation. It sleeps, reacts to touch, and supports petting with haptic feedback, so remote control feels less like a cold tool.
+- **Multi-account, seamless switching**: the profile page lists the Google accounts already signed in on the device (with online markers and Pro badges); tap to switch, or "Add another account" at any time, with no repeated sign-out/sign-in.
+- **Context indicator under the input box**: a persistent context-usage percentage inside the composer, updated live, so you always know how much context is left instead of noticing only when the model slows down or truncates.
+
+The official app has clear strengths too: Google-managed cloud remote agents, the official account/security model, browser-subagent streaming, and Play Store distribution with auto-updates. The two can coexist.
+
 ## 2. Architecture and Network Connection Implementation
 
 ### 2.1 Overall Topology
