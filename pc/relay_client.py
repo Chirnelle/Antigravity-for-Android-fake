@@ -248,12 +248,31 @@ class MiniWsClient:
             pass
 
 
+import argparse
+import base64
+import hashlib
+import http.client
+import json
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+# ... existing code ...
 class RelayBridgeClient:
-    def __init__(self, relay_url: str, relay_token: str, local_host: str = "127.0.0.1", local_port: int = 8765):
+    def __init__(self, relay_url: str, relay_token: str, local_host: str = "127.0.0.1", local_port: int = 8765, idle_timeout: int = 0):
         self.relay_url = relay_url.rstrip("/")
         self.relay_token = relay_token
         self.local_host = local_host
         self.local_port = local_port
+        self.idle_timeout = max(0, int(idle_timeout))
+        self._last_activity = time.monotonic()
+        self._idle_exited = False
         self._stop = threading.Event()
         self._active_conns: dict[str, http.client.HTTPConnection] = {}
         self._conns_lock = threading.Lock()
@@ -352,6 +371,19 @@ class RelayBridgeClient:
                 pass
 
     def _run_once(self) -> None:
+        self._last_activity = time.monotonic()
+        if self.idle_timeout > 0:
+            def _watchdog():
+                while not self._stop.is_set() and self._ws == ws:
+                    time.sleep(5)
+                    with self._conns_lock:
+                        if not self._active_conns and (time.monotonic() - self._last_activity >= self.idle_timeout):
+                            print(f"[relay-client] idle for {self.idle_timeout}s; disconnecting to let Cloud Run scale to zero", flush=True)
+                            self._idle_exited = True
+                            self.stop()
+                            break
+            threading.Thread(target=_watchdog, daemon=True).start()
+
         ws_url = self._tunnel_ws_url()
         host_name = socket.gethostname()
         ws = MiniWsClient(
@@ -376,11 +408,16 @@ class RelayBridgeClient:
                     continue
                 t = msg.get("t")
                 if t == "req":
+                    self._last_activity = time.monotonic()
                     threading.Thread(
                         target=self._forward_request,
                         args=(ws, msg),
                         daemon=True,
                     ).start()
+                elif t == "reconnect":
+                    with open(SCRIPT_DIR / "bridge-reconnect.request", "w") as f:
+                        f.write(f"ws:{msg.get('nonce', '')}\n")
+                    break
                 elif t == "abort":
                     rid = str(msg.get("id") or "")
                     with self._conns_lock:
@@ -405,6 +442,8 @@ class RelayBridgeClient:
                 self._run_once()
             except Exception as exc:
                 print(f"[relay-client] disconnected ({exc}); reconnecting in {backoff:.1f}s", file=sys.stderr, flush=True)
+            if self._idle_exited:
+                return 0
             if time.monotonic() - started > 15.0:
                 backoff = 0.5
             else:
@@ -420,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--local-host", default="127.0.0.1")
     parser.add_argument("--local-port", type=int, default=0,
                         help="Local bridge port (0 = auto-read pc/bridge-port.txt or default 19876)")
+    parser.add_argument("--idle-timeout", type=int, default=0, help="Idle timeout in seconds (0=disabled)")
     args = parser.parse_args(argv)
 
     local_port = args.local_port
@@ -436,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
         print("error: missing relay token (pass --token, AG_RELAY_TOKEN, or create pc/bridge-token.txt)", file=sys.stderr)
         return 2
 
-    client = RelayBridgeClient(relay_url, relay_token, args.local_host, local_port)
+    client = RelayBridgeClient(relay_url, relay_token, args.local_host, local_port, idle_timeout=args.idle_timeout)
 
     def _handle_sig(_signum, _frame):
         client.stop()

@@ -787,7 +787,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) {
                     suggestions?.dismiss()
-                    if (working) enqueueDraft() else submitDraft()
+                    if (working && !isLocalPcBridgeCommand()) enqueueDraft() else submitDraft()
                     true
                 } else {
                     false
@@ -879,7 +879,7 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             setOnClickListener {
                 when (state) {
                     ComposerActionButton.State.STOP -> listener?.onStopGeneration()
-                    ComposerActionButton.State.READY -> if (working) enqueueDraft() else submitDraft()
+                    ComposerActionButton.State.READY -> if (working && !isLocalPcBridgeCommand()) enqueueDraft() else submitDraft()
                     ComposerActionButton.State.SENDING -> {}
                     else -> {}
                 }
@@ -2895,6 +2895,9 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
             else -> ComposerActionButton.State.EMPTY
         }
     }
+
+    private fun isLocalPcBridgeCommand(): Boolean =
+        editor.text?.toString()?.trim()?.equals("/pc_bridge", ignoreCase = true) == true
 
     private fun enqueueDraft() {
         if (sending) return

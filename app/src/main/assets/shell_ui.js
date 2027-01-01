@@ -348,13 +348,11 @@
     var lastMarketRedirectAt = 0;
     var marketSavedScrollTop = 0;
     var marketSavedScrollEl = null;
-    var marketDetailActive = false;
-    var marketPendingUntil = 0;
-    var marketPendingTimer = null;
-    var lastMarketDetailSig = '';
     var marketExitRestoringUntil = 0;
+    var marketListHref = '';
+    var wasInMarketDetail = false;
+    var lastReportedMarketDetail = false;
     var marketAddPollTimer = null;
-    var marketPendingTimestamp = 0;
 
     function isMarketSearchPresent() {
       try {
@@ -404,7 +402,7 @@
     function captureMarketScrollPos(evTarget) {
       try {
         if (currentMode !== 'plugins') return;
-        if (marketDetailActive || Date.now() < marketExitRestoringUntil) return;
+        if (wasInMarketDetail || Date.now() < marketExitRestoringUntil) return;
         if (!isMarketSearchPresent()) return;
         if (evTarget && evTarget !== document && evTarget !== window && evTarget.scrollTop > 0 &&
             evTarget.scrollHeight > evTarget.clientHeight + 20) {
@@ -535,29 +533,12 @@
       document.addEventListener('scroll', function(ev) { captureMarketScrollPos(ev && ev.target); }, true);
       document.addEventListener('pointerdown', function() { captureMarketScrollPos(null); }, true);
       document.addEventListener('click', function(ev) {
-        if (!isUiOwnerFrame() || currentMode !== 'plugins' || marketDetailActive) return;
-        if (!isMarketSearchPresent()) return;
-        var card = findClickedMarketCard(ev && ev.target);
-        if (!card) return;
-        var preview = extractMarketCardPreview(card);
-        if (!preview) return;
-        captureMarketScrollPos(null);
-        document.documentElement.setAttribute('data-ag-market-detail', '1');
-        marketDetailActive = true;
-        marketPendingUntil = Date.now() + 1100;
-        lastMarketDetailSig = '';
-        emitMarketDetail(preview);
-        if (marketPendingTimer) { try { clearTimeout(marketPendingTimer); } catch (e) {} }
-        marketPendingTimer = setTimeout(function() {
-          marketPendingTimer = null;
-          if (marketDetailActive && isMarketSearchPresent()) {
-            document.documentElement.removeAttribute('data-ag-market-detail');
-            marketDetailActive = false;
-            marketPendingUntil = 0;
-            lastMarketDetailSig = '';
-            emitMarketDetail({ cancelled: true });
-          }
-        }, 950);
+        if (!isUiOwnerFrame() || currentMode !== 'plugins') return;
+        if (isMarketSearchPresent()) {
+          captureMarketScrollPos(null);
+        }
+        setTimeout(tick, 80);
+        setTimeout(tick, 320);
       }, true);
     } catch (e) {}
 
@@ -571,6 +552,84 @@
         }
       }
       return null;
+    }
+
+    function findMarketDetailBackButton() {
+      try {
+        var mainRoot = document.querySelector('main, [role="main"], #main-content') || document.body;
+        if (!mainRoot) return null;
+        function isSkippedEl(el) {
+          if (!el) return true;
+          try {
+            if (el.closest && el.closest('[data-ag-shell-hide="1"], [data-ag-market-hidden="1"], [data-testid="mobile-back-to-home"], #ag-shell-welcome')) return true;
+          } catch (e) {}
+          return false;
+        }
+        var selA = 'button[aria-label*="Back" i], [role="button"][aria-label*="Back" i], a[aria-label*="Back" i], [data-testid*="back" i]:not([data-testid="mobile-back-to-home"])';
+        var listA = mainRoot.querySelectorAll(selA);
+        for (var i = 0; i < listA.length; i++) {
+          if (isSkippedEl(listA[i])) continue;
+          if (isElVisible(listA[i])) return listA[i];
+        }
+        var listB = mainRoot.querySelectorAll('button, [role="button"], a');
+        for (var j = 0; j < listB.length; j++) {
+          var el = listB[j];
+          if (isSkippedEl(el) || !isElVisible(el)) continue;
+          var t = normText(el.innerText || el.textContent || '');
+          if (/^(?:←|‹|back|back to (?:plugins|marketplace)|all plugins|marketplace)$/i.test(t)) return el;
+          if (el.tagName === 'A' && el.getAttribute('href')) {
+            try {
+              var u = new URL(el.getAttribute('href'), location.href);
+              if (u.origin === location.origin &&
+                  /\/(?:customizations|plugins)(?:\/marketplace)?\/?$/i.test(u.pathname) &&
+                  u.pathname !== (location.pathname || '')) {
+                return el;
+              }
+            } catch (e) {}
+          }
+        }
+        var mainRect = mainRoot.getBoundingClientRect ? mainRoot.getBoundingClientRect() : { top: 0, left: 0 };
+        var listC = mainRoot.querySelectorAll('button, [role="button"], a');
+        for (var k = 0; k < listC.length; k++) {
+          var e3 = listC[k];
+          if (isSkippedEl(e3) || !isElVisible(e3)) continue;
+          var r3 = e3.getBoundingClientRect ? e3.getBoundingClientRect() : null;
+          if (!r3) continue;
+          if (r3.top < mainRect.top + 140 && r3.left < mainRect.left + 100 && r3.width > 0 && r3.width <= 56 && r3.height <= 56) {
+            if (e3.querySelector('svg')) return e3;
+            var iconTxt = normText(e3.innerText || e3.textContent || '');
+            if (!iconTxt) {
+              var icoEl = e3.querySelector('i, [class*="icon" i], span');
+              if (icoEl) iconTxt = normText(icoEl.textContent || '');
+            }
+            if (/^(?:arrow_back|arrow_back_ios|chevron_left|west|keyboard_backspace)$/i.test(iconTxt)) return e3;
+          }
+        }
+        return null;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function isMarketDetailPage() {
+      try {
+        if (currentMode !== 'plugins') return false;
+        var route = getRouteInfo();
+        var isAutoDom = !!document.querySelector('[data-testid="automations-view"], [data-testid="sidecars-view"]') ||
+          /\/automations?\b|\/sidecars?\b/i.test(location.pathname || '');
+        if (!(route.isPlugins && !isAutoDom)) return false;
+        if (isMarketSearchPresent()) return false;
+        if (document.querySelector('[data-testid="plugin-detail-footer"]')) return true;
+        if (findMarketDetailBackButton()) return true;
+        var mainRoot = document.querySelector('main, [role="main"], #main-content') || document.body;
+        if (findMarketAddButton(mainRoot)) return true;
+        if (marketListHref && location.href && location.href !== marketListHref) return true;
+        var p = location.pathname || '';
+        if (/\/(?:customizations|plugins)\/[^/]+/i.test(p) && !/\/(?:customizations|plugins)(?:\/(?:marketplace|installed))?\/?$/i.test(p)) return true;
+        return false;
+      } catch (e) {
+        return false;
+      }
     }
 
     function scrapeMarketPluginDetail() {
@@ -825,7 +884,7 @@
       var stableCount = 0;
       function step() {
         try {
-          if (currentMode !== 'plugins' || marketDetailActive) return;
+          if (currentMode !== 'plugins' || wasInMarketDetail) return;
           if (isMarketSearchPresent()) {
             var sc = findMarketScroller();
             if (sc && sc.scrollHeight >= targetTop + 40) {
@@ -873,6 +932,7 @@
       return false;
     }
 
+    var marketAddPollTimer = null;
     window.__agClickMarketAdd = function() {
       try {
         var mainRoot = document.querySelector('main, [role="main"], #main-content') || document.body;
@@ -914,38 +974,73 @@
       }
     };
 
-    window.__agExitMarketDetail = function() {
+    function handleMarketBack() {
       try {
-        if (marketAddPollTimer) { clearInterval(marketAddPollTimer); marketAddPollTimer = null; }
-        marketDetailActive = false;
-        lastMarketDetailSig = '';
+        if (isMarketSearchPresent() || !isMarketDetailPage()) {
+          wasInMarketDetail = false;
+          lastReportedMarketDetail = false;
+          reportShellState();
+          sendPort({ type: 'actionResult', action: 'marketBack', ok: false });
+          return false;
+        }
         marketExitRestoringUntil = Date.now() + 1800;
-        var html = document.documentElement;
-        if (html) html.removeAttribute('data-ag-market-detail');
         var savedTop = marketSavedScrollTop || 0;
-        // Prefer official back button inside main content; fallback to history.back()
-        var backBtn = document.querySelector('main button[aria-label*="Back" i], main [data-testid*="back"], button[aria-label="Back"]');
+        var backBtn = findMarketDetailBackButton();
         if (backBtn) {
-          backBtn.click();
+          try { backBtn.click(); } catch (e) {}
         } else {
           try { history.back(); } catch (e) {}
         }
         restoreMarketScrollLoop(savedTop);
+        setTimeout(function() {
+          try {
+            if (currentMode !== 'plugins') return;
+            if (!isMarketSearchPresent()) {
+              if (backBtn) {
+                try { history.back(); } catch (e) {}
+              } else if (marketListHref && marketListHref !== location.href) {
+                try { location.assign(marketListHref); } catch (e) {}
+              }
+            }
+            tick();
+          } catch (e) {}
+        }, 380);
+        setTimeout(function() {
+          try {
+            if (currentMode !== 'plugins') return;
+            if (!isMarketSearchPresent()) {
+              if (marketListHref && marketListHref !== location.href) {
+                try { location.assign(marketListHref); } catch (e) {}
+              } else {
+                clickPluginsDirect();
+              }
+            }
+            tick();
+          } catch (e) {}
+        }, 850);
+        sendPort({ type: 'actionResult', action: 'marketBack', ok: true });
         return true;
       } catch (e) {
+        sendPort({ type: 'actionResult', action: 'marketBack', ok: false });
         return false;
       }
-    };
+    }
+    window.__agHandleMarketBack = handleMarketBack;
+    window.__agExitMarketDetail = handleMarketBack;
 
     function enforceMarketView() {
       try {
         var html = document.documentElement;
         if (!html) return;
+        html.removeAttribute('data-ag-market-detail');
+        var oldHidden = document.querySelectorAll('[data-ag-market-hidden="1"]');
+        for (var oh = 0; oh < oldHidden.length; oh++) {
+          oldHidden[oh].removeAttribute('data-ag-market-hidden');
+        }
         if (currentMode !== 'plugins') {
           html.removeAttribute('data-ag-market-ready');
-          html.removeAttribute('data-ag-market-detail');
-          marketDetailActive = false;
-          lastMarketDetailSig = '';
+          wasInMarketDetail = false;
+          lastReportedMarketDetail = false;
           return;
         }
         var route = getRouteInfo();
@@ -954,8 +1049,7 @@
         var onMarketOrSubpage = route.isPlugins && !isAutoDom;
         if (!onMarketOrSubpage) {
           html.setAttribute('data-ag-market-ready', '0');
-          html.removeAttribute('data-ag-market-detail');
-          marketDetailActive = false;
+          wasInMarketDetail = false;
           var now = Date.now();
           if (now - lastMarketRedirectAt > 900) {
             lastMarketRedirectAt = now;
@@ -964,14 +1058,12 @@
           return;
         }
         html.setAttribute('data-ag-market-ready', '1');
-        // Strip everything above the Marketplace search bar (Plugins title, web device switcher, web tabs).
         var searchEl = document.querySelector('[data-testid="customizations_search_input"], input[type="search"], input[placeholder*="Search" i]');
-        if (searchEl) {
-          if (marketDetailActive && Date.now() > marketPendingUntil) {
-            marketDetailActive = false;
-            marketPendingUntil = 0;
-            lastMarketDetailSig = '';
-            html.removeAttribute('data-ag-market-detail');
+        if (searchEl && isMarketSearchPresent()) {
+          if (location.href) marketListHref = location.href;
+          if (wasInMarketDetail) {
+            wasInMarketDetail = false;
+            restoreMarketScrollLoop(marketSavedScrollTop || 0);
           }
           var cur = searchEl;
           var mainRoot = document.querySelector('main, [role="main"], #main-content') || document.body;
@@ -988,35 +1080,19 @@
             depth++;
           }
         } else {
-          // On a Market subpage (e.g. plugin detail), hide top-level "Plugins" h1 and mirror detail into native UI.
+          // On a Market subpage (e.g. web plugin detail), keep the official web page visible
+          // and only hide a redundant top-level "Plugins" h1 heading.
           var h1s = document.querySelectorAll('h1');
           for (var i = 0; i < h1s.length; i++) {
             if (/^plugins?$/i.test(normText(h1s[i].innerText || h1s[i].textContent))) {
               h1s[i].setAttribute('data-ag-market-hidden', '1');
             }
           }
-          if (marketPendingTimer) { try { clearTimeout(marketPendingTimer); } catch (e) {} marketPendingTimer = null; }
-          marketPendingUntil = 0;
-          if (Date.now() > marketExitRestoringUntil) {
-            var detail = scrapeMarketPluginDetail();
-            if (detail && detail.name) {
-              var sig = detail.slug + '|' + detail.name + '|' + detail.isAdded + '|' + detail.isAdding + '|' +
-                (detail.skills ? detail.skills.length : 0) + '|' + (detail.rules ? detail.rules.length : 0) + '|' +
-                (detail.uiPlugins ? detail.uiPlugins.length : 0) + '|' + (detail.mcpServers ? detail.mcpServers.length : 0) + '|' +
-                (detail.suggestedPrompts ? detail.suggestedPrompts.length : 0) + '|' +
-                (detail.contextUsage ? detail.contextUsage.tokens : 0) + '|' +
-                (detail.readmeHtml ? detail.readmeHtml.length : 0);
-              if (sig !== lastMarketDetailSig) {
-                if (emitMarketDetail(detail)) {
-                  lastMarketDetailSig = sig;
-                  marketDetailActive = true;
-                  html.setAttribute('data-ag-market-detail', '1');
-                }
-              } else if (marketDetailActive) {
-                html.setAttribute('data-ag-market-detail', '1');
-              }
-            }
-          }
+          wasInMarketDetail = isMarketDetailPage();
+        }
+        if (wasInMarketDetail !== lastReportedMarketDetail) {
+          lastReportedMarketDetail = wasInMarketDetail;
+          reportShellState();
         }
       } catch (e) {}
     }
@@ -4900,6 +4976,11 @@
       var hasText = !!text.trim();
       var baseAttach = composerAttachmentCount();
       if (!msgId || (!hasText && baseAttach <= 0 && !data.hasAttachment)) { ack(false, 'invalid_request', 'empty'); return false; }
+      if (hasText && text.trim().toLowerCase() === '/pc_bridge') {
+        ack(true, 'local_command', '');
+        sendPort({ type: 'actionResult', action: 'pcBridgeReconnect', ok: true });
+        return true;
+      }
       if (!claimConversationSendId(msgId)) return false;
       var editor = null;
       try {
@@ -5392,6 +5473,11 @@ function removePickedAttachments(msg) {
         var msgId = normText(data.id);
         var text = typeof data.text === 'string' ? data.text.trim() : '';
         if (!msgId || !text) return false;
+        if (text.toLowerCase() === '/pc_bridge') {
+          sendPort({ type: 'actionResult', action: 'outboxSent:' + msgId, ok: true });
+          sendPort({ type: 'actionResult', action: 'pcBridgeReconnect', ok: true });
+          return true;
+        }
         var composer = getComposer();
         if (!composer) {
           sendPort({ type: 'actionResult', action: 'outboxSent:' + msgId, ok: false });

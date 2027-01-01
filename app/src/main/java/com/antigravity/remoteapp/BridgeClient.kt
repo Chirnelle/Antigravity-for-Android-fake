@@ -285,6 +285,16 @@ object BridgeClient {
         postAsync(context, "GET", "/subagents", query, onResult = onResult)
     }
 
+    fun requestConversationOverview(
+        context: Context,
+        conversationId: String?,
+        onResult: (String?) -> Unit
+    ) {
+        val query = LinkedHashMap<String, String>()
+        if (!conversationId.isNullOrBlank()) query["conversation_id"] = conversationId
+        postAsync(context, "GET", "/conversation/overview", query, onResult = onResult)
+    }
+
     fun requestSubagentDetail(context: Context, id: String, onResult: (String?) -> Unit) {
         postAsync(context, "GET", "/subagents/detail", mapOf("id" to id), onResult = onResult)
     }
@@ -412,6 +422,31 @@ object BridgeClient {
             .ifBlank { AppPrefs.bridgeLanUrl(context) }
             .trim()
             .trimEnd('/')
+    }
+
+    fun requestBridgeReconnectTo(
+        context: Context,
+        baseUrl: String,
+        token: String = AppPrefs.bridgeToken(context)
+    ): Boolean {
+        val base = baseUrl.trim().trimEnd('/')
+        if (base.isEmpty() || token.isBlank()) return false
+        if (!base.startsWith("http://", ignoreCase = true) && !base.startsWith("https://", ignoreCase = true)) return false
+        return try {
+            requestJson(
+                base = base,
+                token = token,
+                method = "POST",
+                path = "/bridge/reconnect",
+                query = emptyMap(),
+                body = JSONObject(),
+                readTimeoutMs = 1500,
+                connectTimeoutMs = 1500
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun buildAuthenticatedUrl(context: Context, path: String, query: Map<String, String> = emptyMap()): String? {
@@ -841,12 +876,13 @@ object BridgeClient {
         path: String,
         query: Map<String, String>,
         body: JSONObject?,
-        readTimeoutMs: Int
+        readTimeoutMs: Int,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS
     ): JSONObject {
         assertCleartextHostAllowed(base)
         val urlString = buildUrl(base, path, query)
         val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-            connectTimeout = CONNECT_TIMEOUT_MS
+            connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             requestMethod = method
             instanceFollowRedirects = false

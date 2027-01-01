@@ -1040,7 +1040,7 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         withOverrides.forEachIndexed { idx, it -> baseIndex[it.id] = idx }
 
         // Official 3-section structure:
-        // 0 = Pinned (PC pin order -> custom order -> original order)
+        // 0 = Pinned (custom manual drag order -> PC pin order -> original order)
         // 1 = Running (non-pinned running, newest first)
         // 2 = Idle (non-pinned idle, strictly newest first)
         return withOverrides.sortedWith { a, b ->
@@ -1049,14 +1049,14 @@ class ConversationsView(context: Context) : FrameLayout(context) {
             if (sa != sb) return@sortedWith sa.compareTo(sb)
             when (sa) {
                 0 -> {
+                    val ca = customRank[a.id]
+                    val cb = customRank[b.id]
+                    if (ca != null && cb != null && ca != cb) return@sortedWith ca.compareTo(cb)
                     val pa = pcPinRank[canonicalCid(a.id)]
                     val pb = pcPinRank[canonicalCid(b.id)]
                     if (pa != null && pb != null && pa != pb) return@sortedWith pa.compareTo(pb)
                     if (pa != null && pb == null) return@sortedWith -1
                     if (pa == null && pb != null) return@sortedWith 1
-                    val ca = customRank[a.id]
-                    val cb = customRank[b.id]
-                    if (ca != null && cb != null && ca != cb) return@sortedWith ca.compareTo(cb)
                     (baseIndex[a.id] ?: 0).compareTo(baseIndex[b.id] ?: 0)
                 }
                 else -> {

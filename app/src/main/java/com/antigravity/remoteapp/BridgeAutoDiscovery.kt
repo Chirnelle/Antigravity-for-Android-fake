@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Base64
 import android.util.Log
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -14,8 +15,13 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Zero-touch LAN UDP auto-discovery, proactive PC beacon listener, automatic LAN/Tunnel
@@ -25,9 +31,12 @@ object BridgeAutoDiscovery {
     private const val TAG = "BridgeAutoDiscovery"
     private const val DISCOVERY_PORT = 45876
     private const val BEACON_PORT = 45877
+    private const val RECONNECT_PORT = 45878
     private const val PROBE_PAYLOAD = "AG_BRIDGE_DISCOVER"
+    private const val RECONNECT_PREFIX = "AG_BRIDGE_RECONNECT"
     private const val HEALTH_INTERVAL_MS = 30_000L
     private val inFlight = AtomicBoolean(false)
+    private val discoveryLock = Any()
     private val keeperRunning = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val connectionListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
@@ -158,53 +167,68 @@ object BridgeAutoDiscovery {
         val host: String = ""
     )
 
-    fun discoverAndPairIfNeeded(
-        context: Context,
-        force: Boolean = false,
-        onDone: ((DiscoveryResult) -> Unit)? = null
-    ) {
-        val app = context.applicationContext
-        if (!inFlight.compareAndSet(false, true)) return
-        Thread {
+    data class ReconnectResult(
+        val connected: Boolean,
+        val pcNotified: Boolean
+    )
+
+    private fun discoverAndPairSync(app: Context, force: Boolean): DiscoveryResult {
+        synchronized(discoveryLock) {
             var result = DiscoveryResult(false)
             try {
-                val existingUrl = AppPrefs.bridgeUrl(app)
-                val existingToken = AppPrefs.bridgeToken(app)
-                val savedRelayUrl = AppPrefs.bridgeRelayUrl(app)
+                var existingUrl = AppPrefs.bridgeUrl(app)
+                var existingToken = AppPrefs.bridgeToken(app)
+                var savedRelayUrl = AppPrefs.bridgeRelayUrl(app)
+                if (savedRelayUrl.isEmpty()) {
+                    val configuredRelay = BuildConfig.BOOTSTRAP_RELAY_URL.trim().trimEnd('/')
+                    if (configuredRelay.startsWith("https://", ignoreCase = true)) {
+                        AppPrefs.saveBridgeRelayUrl(app, configuredRelay)
+                        savedRelayUrl = configuredRelay
+                    }
+                }
+                if (existingToken.isEmpty()) {
+                    val bootstrapped = tryBootstrapFromCloudRun(app)
+                    if (bootstrapped != null) {
+                        updateConnected(true)
+                        return bootstrapped
+                    }
+                    existingUrl = AppPrefs.bridgeUrl(app)
+                    existingToken = AppPrefs.bridgeToken(app)
+                    savedRelayUrl = AppPrefs.bridgeRelayUrl(app)
+                }
                 if (!force && existingUrl.isNotEmpty() && existingToken.isNotEmpty()) {
                     // If currently on Cloud Run fallback, check if Cloudflare has recovered so normal traffic returns to Cloudflare.
                     if (savedRelayUrl.isNotEmpty() && existingUrl.equals(savedRelayUrl, ignoreCase = true)) {
                         val promoted = tryPromoteFromRelayDirectory(app, savedRelayUrl, existingToken, allowRelayFallback = false)
                         if (promoted != null) {
-                            result = DiscoveryResult(true, promoted, "")
                             updateConnected(true)
-                            return@Thread
+                            return DiscoveryResult(true, promoted, "")
                         }
                     }
                     if (isBridgeHealthy(existingUrl, existingToken)) {
-                        result = DiscoveryResult(true, existingUrl, "")
                         updateConnected(true)
-                        return@Thread
+                        return DiscoveryResult(true, existingUrl, "")
                     }
                 }
                 // Automatic failover across remembered LAN and Cloudflare Tunnel endpoints first.
                 if (existingToken.isNotEmpty()) {
-                    for (candidate in listOf(AppPrefs.bridgeLanUrl(app), AppPrefs.bridgeTunnelUrl(app))) {
+                    val candidates = LinkedHashSet<String>()
+                    candidates.add(AppPrefs.bridgeLanUrl(app))
+                    candidates.add(AppPrefs.bridgeTunnelUrl(app))
+                    for (candidate in candidates) {
                         if (candidate.isNotEmpty() && candidate != existingUrl && isBridgeHealthy(candidate, existingToken)) {
                             AppPrefs.saveBridgeUrl(app, candidate)
                             Log.i(TAG, "Bridge failover succeeded -> $candidate")
-                            result = DiscoveryResult(true, candidate, "")
                             updateConnected(true)
-                            return@Thread
+                            return DiscoveryResult(true, candidate, "")
                         }
                     }
                     // Dual-insurance Cloud Run lookup: fetch latest verified Cloudflare URL, or seamlessly fail over to Cloud Run tunnel.
                     if (savedRelayUrl.isNotEmpty()) {
                         val resolved = tryPromoteFromRelayDirectory(app, savedRelayUrl, existingToken, allowRelayFallback = true)
                         if (resolved != null) {
-                            result = DiscoveryResult(true, resolved, "")
                             updateConnected(true)
-                            return@Thread
+                            return DiscoveryResult(true, resolved, "")
                         }
                     }
                 }
@@ -236,11 +260,261 @@ object BridgeAutoDiscovery {
                 if (!result.connected) updateConnected(false)
             } catch (e: Exception) {
                 Log.d(TAG, "LAN discovery skipped: ${e.javaClass.simpleName}: ${e.message}")
+            }
+            return result
+        }
+    }
+
+    fun discoverAndPairIfNeeded(
+        context: Context,
+        force: Boolean = false,
+        onDone: ((DiscoveryResult) -> Unit)? = null
+    ) {
+        val app = context.applicationContext
+        if (!inFlight.compareAndSet(false, true)) return
+        Thread {
+            val result = try {
+                discoverAndPairSync(app, force)
             } finally {
                 inFlight.set(false)
-                onDone?.let { cb -> mainHandler.post { cb(result) } }
             }
+            onDone?.let { cb -> mainHandler.post { cb(result) } }
         }.start()
+    }
+
+    private fun hmacSha256Hex(token: String, message: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(token.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return mac.doFinal(message.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun sendReconnectBroadcast(app: Context, token: String): Boolean {
+        if (token.isBlank()) return false
+        val ts = System.currentTimeMillis()
+        val sig = try {
+            hmacSha256Hex(token, "ag-bridge-reconnect:$ts")
+        } catch (_: Exception) {
+            return false
+        }
+        val payload = "$RECONNECT_PREFIX $ts $sig".toByteArray(Charsets.UTF_8)
+        var socket: DatagramSocket? = null
+        var sentAny = false
+        try {
+            socket = DatagramSocket().apply {
+                broadcast = true
+                soTimeout = 500
+            }
+            val targets = LinkedHashSet<InetAddress>()
+            targets.add(InetAddress.getByName("255.255.255.255"))
+            try {
+                val ifaces = NetworkInterface.getNetworkInterfaces()
+                while (ifaces != null && ifaces.hasMoreElements()) {
+                    val iface = ifaces.nextElement()
+                    if (!iface.isUp || iface.isLoopback) continue
+                    for (ia in iface.interfaceAddresses) {
+                        val bcast = ia.broadcast
+                        if (bcast is Inet4Address) targets.add(bcast)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            for (candidateUrl in listOf(
+                AppPrefs.bridgeLanUrl(app),
+                AppPrefs.bridgeUrl(app),
+                AppPrefs.bridgeTunnelUrl(app)
+            )) {
+                val host = runCatching { java.net.URI(candidateUrl).host }.getOrNull().orEmpty()
+                if (host.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))) {
+                    runCatching { targets.add(InetAddress.getByName(host)) }
+                }
+            }
+            for (round in 0..1) {
+                for (addr in targets) {
+                    try {
+                        socket.send(DatagramPacket(payload, payload.size, addr, RECONNECT_PORT))
+                        sentAny = true
+                    } catch (_: Exception) {
+                    }
+                }
+                if (round == 0) {
+                    try { Thread.sleep(120L) } catch (_: InterruptedException) {}
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { socket?.close() } catch (_: Exception) {}
+        }
+        return sentAny
+    }
+
+    /**
+     * Tells the PC to restart its bridge (UDP HMAC broadcast + HTTP POST /bridge/reconnect),
+     * then polls discovery until the restarted bridge answers again.
+     */
+    fun triggerPcReconnect(context: Context, onDone: ((ReconnectResult) -> Unit)? = null) {
+        val app = context.applicationContext
+        Thread({
+            var token = AppPrefs.bridgeToken(app).trim()
+            if (token.isEmpty()) {
+                val bootstrapped = tryBootstrapFromCloudRun(app)
+                if (bootstrapped != null && bootstrapped.connected) {
+                    mainHandler.post { onDone?.invoke(ReconnectResult(true, true)) }
+                    return@Thread
+                }
+                token = AppPrefs.bridgeToken(app).trim()
+            }
+            val relayUrl = AppPrefs.bridgeRelayUrl(app)
+                .ifBlank { BuildConfig.BOOTSTRAP_RELAY_URL.trim().trimEnd('/') }
+            if (token.isEmpty() && (relayUrl.isEmpty() || BuildConfig.BOOTSTRAP_KEY.isBlank())) {
+                mainHandler.post { onDone?.invoke(ReconnectResult(false, false)) }
+                return@Thread
+            }
+            var pcNotified = if (token.isNotEmpty()) sendReconnectBroadcast(app, token) else false
+            val candidates = LinkedHashSet<String>()
+            for (raw in listOf(
+                AppPrefs.bridgeUrl(app),
+                AppPrefs.bridgeLanUrl(app),
+                AppPrefs.bridgeTunnelUrl(app)
+            )) {
+                val u = raw.trim().trimEnd('/')
+                if (u.isNotEmpty()) candidates.add(u)
+            }
+            var directHttpNotified = false
+            if (token.isNotEmpty()) {
+                for (candidate in candidates) {
+                    if (BridgeClient.requestBridgeReconnectTo(app, candidate, token)) {
+                        pcNotified = true
+                        directHttpNotified = true
+                        break
+                    }
+                }
+            }
+            // If direct LAN/Cloudflare reconnect didn't reach PC, queue reconnect via Cloud Run mailbox.
+            if (!directHttpNotified && relayUrl.startsWith("https://", ignoreCase = true)) {
+                if (requestRelayReconnect(relayUrl, token)) {
+                    pcNotified = true
+                }
+            }
+            try { Thread.sleep(900L) } catch (_: InterruptedException) {}
+            val deadline = System.currentTimeMillis() + 25_000L
+            var connected = false
+            while (System.currentTimeMillis() < deadline) {
+                connected = discoverAndPairSync(app, force = true).connected
+                if (connected) break
+                try { Thread.sleep(1200L) } catch (_: InterruptedException) { break }
+            }
+            val result = ReconnectResult(connected || isBridgeConnected, pcNotified)
+            mainHandler.post { onDone?.invoke(result) }
+        }, "bridge-pc-reconnect").apply { isDaemon = true }.start()
+    }
+
+    private fun buildBootstrapAuthHeader(): String {
+        val key = BuildConfig.BOOTSTRAP_KEY.trim()
+        if (key.isEmpty()) return ""
+        val ts = System.currentTimeMillis() / 1000L
+        val sig = runCatching { hmacSha256Hex(key, "ag-bootstrap-auth:$ts") }.getOrNull().orEmpty()
+        return if (sig.isNotEmpty()) "$ts.$sig" else ""
+    }
+
+    private fun decryptBootstrapEnvelope(bootstrapKey: String, ivB64: String, ctB64: String): JSONObject? {
+        return try {
+            val aesKey = MessageDigest.getInstance("SHA-256")
+                .digest("ag-bootstrap-v1:$bootstrapKey".toByteArray(Charsets.UTF_8))
+            val iv = Base64.decode(ivB64, Base64.DEFAULT)
+            val ct = Base64.decode(ctB64, Base64.DEFAULT)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(128, iv))
+            cipher.updateAAD("ag-bootstrap-v1".toByteArray(Charsets.UTF_8))
+            val plain = cipher.doFinal(ct).toString(Charsets.UTF_8)
+            JSONObject(plain)
+        } catch (e: Exception) {
+            Log.w(TAG, "Bootstrap envelope decrypt failed: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    /**
+     * Zero-touch bootstrap via Cloud Run `GET /_relay/bootstrap` using personal BuildConfig
+     * BOOTSTRAP_RELAY_URL + BOOTSTRAP_KEY. Decrypts AES-256-GCM envelope locally so Cloud Run
+     * never sees plaintext bridge tokens.
+     */
+    private fun tryBootstrapFromCloudRun(app: Context): DiscoveryResult? {
+        val relayUrl = AppPrefs.bridgeRelayUrl(app)
+            .ifBlank { BuildConfig.BOOTSTRAP_RELAY_URL.trim().trimEnd('/') }
+        val bootstrapKey = BuildConfig.BOOTSTRAP_KEY.trim()
+        if (!relayUrl.startsWith("https://", ignoreCase = true) || bootstrapKey.isEmpty()) return null
+        val authHdr = buildBootstrapAuthHeader()
+        if (authHdr.isEmpty()) return null
+        return try {
+            val conn = (URL("$relayUrl/_relay/bootstrap").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4000
+                readTimeout = 4000
+                instanceFollowRedirects = false
+                setRequestProperty("X-Bootstrap-Auth", authHdr)
+            }
+            val respJson = try {
+                if (conn.responseCode !in 200..299) return null
+                JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText().take(32768) })
+            } finally {
+                conn.disconnect()
+            }
+            val env = respJson.optJSONObject("envelope") ?: return null
+            val iv = env.optString("iv", "").trim()
+            val ct = env.optString("ct", "").trim()
+            if (iv.isEmpty() || ct.isEmpty()) return null
+            val payload = decryptBootstrapEnvelope(bootstrapKey, iv, ct) ?: return null
+            val bridgeToken = payload.optString("bridge_token", "").trim()
+            if (bridgeToken.isEmpty()) return null
+
+            val cfUrl = payload.optString("cf_url", "").ifBlank { respJson.optString("cf_url", "") }.trim().trimEnd('/')
+            val lanUrl = payload.optString("lan_url", "").trim().trimEnd('/')
+            val envRelay = payload.optString("relay_url", "").ifBlank { relayUrl }.trim().trimEnd('/')
+            AppPrefs.saveBridgeToken(app, bridgeToken)
+            if (envRelay.startsWith("https://", ignoreCase = true)) AppPrefs.saveBridgeRelayUrl(app, envRelay)
+            if (lanUrl.isNotEmpty()) AppPrefs.saveBridgeLanUrl(app, lanUrl)
+            if (cfUrl.startsWith("https://", ignoreCase = true)) AppPrefs.saveBridgeTunnelUrl(app, cfUrl)
+
+            val preferred = listOf(cfUrl, lanUrl, envRelay)
+                .filter { it.isNotEmpty() }
+                .firstOrNull { isBridgeHealthy(it, bridgeToken) }
+                ?: cfUrl.ifBlank { lanUrl.ifBlank { envRelay } }
+            if (preferred.isNotEmpty()) {
+                AppPrefs.saveBridgeUrl(app, preferred)
+            }
+            FcmConfig.ensureFromBridgeIfNeeded(app, force = true)
+            Log.i(TAG, "Zero-touch Cloud Run bootstrap succeeded -> $preferred")
+            DiscoveryResult(preferred.isNotEmpty(), preferred, "bootstrap")
+        } catch (e: Exception) {
+            Log.d(TAG, "Cloud Run bootstrap skipped: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun requestRelayReconnect(relayUrl: String, token: String): Boolean {
+        val cleanRelay = relayUrl.trim().trimEnd('/')
+        if (!cleanRelay.startsWith("https://", ignoreCase = true)) return false
+        return try {
+            val conn = (URL("$cleanRelay/_relay/reconnect").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 3500
+                readTimeout = 3500
+                instanceFollowRedirects = false
+                doOutput = true
+                if (token.isNotEmpty()) setRequestProperty("X-Bridge-Token", token)
+                val authHdr = buildBootstrapAuthHeader()
+                if (authHdr.isNotEmpty()) setRequestProperty("X-Bootstrap-Auth", authHdr)
+                setRequestProperty("Content-Type", "application/json")
+            }
+            try {
+                conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+                conn.responseCode in 200..299
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /**

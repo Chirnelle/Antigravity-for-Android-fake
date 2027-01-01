@@ -94,7 +94,17 @@ object AppPrefs {
             val scoped = prefs.getString(accountBridgeUrlKey(accountId), "").orEmpty().trim()
             if (scoped.isNotEmpty()) return scoped
         }
-        return prefs.getString(KEY_BRIDGE_URL, "").orEmpty().trim()
+        val global = prefs.getString(KEY_BRIDGE_URL, "").orEmpty().trim()
+        if (global.isNotEmpty()) return global
+        // Share the same PC bridge URL across accounts on this phone if another slot already paired.
+        for ((k, v) in prefs.all) {
+            if (k.startsWith("acct_") && k.endsWith("_bridge_url") && v is String && v.isNotBlank()) {
+                val found = v.trim()
+                prefs.edit().putString(KEY_BRIDGE_URL, found).apply()
+                return found
+            }
+        }
+        return ""
     }
 
     fun saveBridgeUrl(context: Context, url: String, accountId: String = AccountRegistry.activeAccountId(context)) {
@@ -102,7 +112,10 @@ object AppPrefs {
         val editor = get(context).edit()
         if (accountId != AccountRegistry.DEFAULT_ACCOUNT_ID && accountId.isNotBlank()) {
             if (trimmed.isEmpty()) editor.remove(accountBridgeUrlKey(accountId))
-            else editor.putString(accountBridgeUrlKey(accountId), trimmed)
+            else {
+                editor.putString(accountBridgeUrlKey(accountId), trimmed)
+                editor.putString(KEY_BRIDGE_URL, trimmed)
+            }
         } else {
             editor.putString(KEY_BRIDGE_URL, trimmed)
         }
@@ -156,6 +169,21 @@ object AppPrefs {
             saveBridgeToken(context, legacy)
             return legacy
         }
+        // Share the same PC bridge token across accounts on this phone if another slot already paired.
+        for ((k, v) in prefs.all) {
+            if (k.startsWith("acct_") && k.endsWith("_bridge_token_enc") && v is String && v.isNotBlank()) {
+                when (val r = SecretStore.decryptChecked(v.trim())) {
+                    is SecretStore.DecryptResult.Ok -> if (r.value.isNotBlank()) {
+                        val tok = r.value.trim()
+                        SecretStore.encrypt(tok)?.let { encGlobal ->
+                            prefs.edit().putString(KEY_BRIDGE_TOKEN_ENC, encGlobal).apply()
+                        }
+                        return tok
+                    }
+                    else -> {}
+                }
+            }
+        }
         return ""
     }
 
@@ -168,9 +196,15 @@ object AppPrefs {
                 editor.remove(key)
             } else {
                 val enc = SecretStore.encrypt(trimmed)
-                if (enc != null) editor.putString(key, enc)
+                if (enc != null) {
+                    editor.putString(key, enc)
+                    editor.putString(KEY_BRIDGE_TOKEN_ENC, enc).remove(KEY_BRIDGE_TOKEN)
+                }
             }
             editor.apply()
+            if (trimmed.isNotEmpty()) {
+                FcmConfig.ensureFromBridgeIfNeeded(context.applicationContext, force = true)
+            }
             return
         }
         if (trimmed.isEmpty()) {

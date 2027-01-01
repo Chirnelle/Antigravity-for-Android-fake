@@ -13,6 +13,20 @@ val keystoreProps = Properties().apply {
     }
 }
 
+val localPropsFile = rootProject.file("local.properties")
+val localProps = Properties().apply {
+    if (localPropsFile.exists()) {
+        FileInputStream(localPropsFile).use { load(it) }
+    }
+}
+
+fun localPropEscaped(name: String): String {
+    val raw = localProps.getProperty(name)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(name)?.takeIf { it.isNotBlank() }
+        ?: ""
+    return raw.trim().replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
 fun releaseSigningValue(propKey: String, envKey: String): String? =
     keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
         ?: System.getenv(envKey)?.takeIf { it.isNotBlank() }
@@ -28,8 +42,14 @@ android {
         applicationId = "com.antigravity.remoteapp"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.3.2"
+        versionCode = 8
+        versionName = "0.3.3"
+        buildConfigField("String", "BOOTSTRAP_RELAY_URL", "\"${localPropEscaped("BOOTSTRAP_RELAY_URL")}\"")
+        buildConfigField("String", "BOOTSTRAP_KEY", "\"${localPropEscaped("BOOTSTRAP_KEY")}\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     signingConfigs {

@@ -9,6 +9,8 @@ import re
 import signal
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from functools import lru_cache
@@ -18,7 +20,7 @@ from typing import Any
 SERVER_NAME = "antigravity-remote-bridge"
 SERVER_VERSION = "1.0.0"
 PROTOCOL_VERSION = "2024-11-05"
-BRIDGE_BASE = "http://127.0.0.1:8765"
+DEFAULT_BRIDGE_PORT = 19876
 
 SAFE_HEALTH_KEYS = frozenset({
     "ok", "service", "version", "protocol_version", "auth", "terminal",
@@ -121,6 +123,22 @@ def whitelist(data: Any, allowed: frozenset[str]) -> dict[str, Any]:
     return out
 
 
+def bridge_base() -> str:
+    env_url = os.environ.get("AG_BRIDGE_URL", "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    port = DEFAULT_BRIDGE_PORT
+    try:
+        port_file = pc_file("bridge-port.txt")
+        if port_file.is_file():
+            val = int(port_file.read_text(encoding="utf-8", errors="ignore").strip())
+            if 1024 <= val <= 65535:
+                port = val
+    except Exception:
+        pass
+    return f"http://127.0.0.1:{port}"
+
+
 def http_json(
     method: str,
     path: str,
@@ -135,8 +153,9 @@ def http_json(
     if body is not None:
         payload = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(BRIDGE_BASE + path, data=payload, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    req = urllib.request.Request(bridge_base() + path, data=payload, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
         raw = resp.read(65536).decode("utf-8", "replace")
     data = json.loads(raw)
     if not isinstance(data, dict):
@@ -225,6 +244,256 @@ def is_autostart_process(pid: int) -> bool:
     return pid_alive(pid) and "bridge_autostart.py" in pid_command_line(pid)
 
 
+def _current_autostart_pid() -> int | None:
+    pid = autostart_pid()
+    if pid is not None and is_autostart_process(pid):
+        return pid
+    return None
+
+
+_supervisor_lock = threading.Lock()
+_supervisor_stop = threading.Event()
+_supervisor_thread: threading.Thread | None = None
+_child_proc: subprocess.Popen | None = None
+_child_pid: int = 0
+_last_spawn_at: float = 0.0
+_restart_backoff: float = 0.5
+_suppress_auto_start: bool = False
+_shutting_down: bool = False
+
+
+def _child_pids_of(pid: int) -> list[int]:
+    out: list[int] = []
+    try:
+        task_dir = Path(f"/proc/{pid}/task")
+        if task_dir.is_dir():
+            for task in task_dir.iterdir():
+                children_file = task / "children"
+                if children_file.is_file():
+                    for tok in children_file.read_text(encoding="utf-8", errors="ignore").split():
+                        if tok.isdigit():
+                            cpid = int(tok)
+                            if cpid not in out:
+                                out.append(cpid)
+    except Exception:
+        pass
+    if out or os.name == "nt":
+        return out
+    try:
+        res = subprocess.run(
+            ["ps", "--ppid", str(pid), "-o", "pid="],
+            capture_output=True, text=True, timeout=3,
+        )
+        for tok in (res.stdout or "").split():
+            if tok.isdigit():
+                cpid = int(tok)
+                if cpid not in out:
+                    out.append(cpid)
+    except Exception:
+        pass
+    return out
+
+
+def _descendant_pids(pid: int, depth: int = 2) -> list[int]:
+    result: list[int] = []
+    queue = [pid]
+    for _ in range(depth):
+        next_queue: list[int] = []
+        for parent in queue:
+            for cpid in _child_pids_of(parent):
+                if cpid not in result:
+                    result.append(cpid)
+                    next_queue.append(cpid)
+        queue = next_queue
+    return result
+
+
+def _is_bridge_related_process(pid: int) -> bool:
+    cmd = pid_command_line(pid)
+    if not cmd:
+        return False
+    return any(name in cmd for name in ("bridge_autostart.py", "bridge_server.py", "relay_client.py", "cloudflared"))
+
+
+def _spawn_autostart() -> int:
+    global _child_proc, _child_pid, _last_spawn_at
+    script = pc_file("bridge_autostart.py")
+    if not script.is_file():
+        raise RuntimeError("pc/bridge_autostart.py not found")
+    env = os.environ.copy()
+    env["AG_BRIDGE_OWNER_PID"] = str(os.getpid())
+    kwargs: dict[str, Any] = {
+        "cwd": str(find_repo_root()),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": env,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen([sys.executable, str(script)], **kwargs)
+    _child_proc = proc
+    _child_pid = proc.pid
+    _last_spawn_at = time.monotonic()
+    return proc.pid
+
+
+def _supervisor_loop() -> None:
+    global _child_proc, _child_pid, _restart_backoff, _last_spawn_at
+    while not _supervisor_stop.is_set():
+        sleep_for = 0.5
+        try:
+            with _supervisor_lock:
+                if _shutting_down or _suppress_auto_start:
+                    sleep_for = 0.5
+                else:
+                    live_pid = 0
+                    if _child_proc is not None:
+                        rc = _child_proc.poll()
+                        if rc is not None:
+                            lived = time.monotonic() - _last_spawn_at
+                            log(f"bridge_autostart pid={_child_pid} exited rc={rc} after {lived:.1f}s")
+                            _child_proc = None
+                            _child_pid = 0
+                            if lived < 3.0:
+                                _restart_backoff = min(max(_restart_backoff, 0.5) * 2.0, 5.0)
+                            else:
+                                _restart_backoff = 0.5
+                        else:
+                            live_pid = _child_pid
+                    if not live_pid:
+                        disk_pid = autostart_pid()
+                        if disk_pid is not None and is_autostart_process(disk_pid):
+                            live_pid = disk_pid
+                            _restart_backoff = 0.5
+                    if not live_pid:
+                        now = time.monotonic()
+                        remaining = _restart_backoff - (now - _last_spawn_at) if _last_spawn_at else 0.0
+                        if remaining > 0:
+                            sleep_for = min(remaining, 0.5)
+                        else:
+                            try:
+                                pid = _spawn_autostart()
+                                log(f"started bridge_autostart pid={pid}")
+                            except Exception as exc:
+                                log(f"failed to start bridge_autostart: {type(exc).__name__}: {exc}")
+                                _last_spawn_at = time.monotonic()
+                                _restart_backoff = min(max(_restart_backoff, 0.5) * 2.0, 5.0)
+                                sleep_for = min(_restart_backoff, 2.0)
+        except Exception as exc:
+            log(f"supervisor loop error: {type(exc).__name__}: {exc}")
+        if _supervisor_stop.wait(max(0.05, sleep_for)):
+            break
+
+
+def start_supervisor() -> None:
+    global _supervisor_thread, _shutting_down
+    with _supervisor_lock:
+        _shutting_down = False
+        _supervisor_stop.clear()
+        if _supervisor_thread is not None and _supervisor_thread.is_alive():
+            return
+        _supervisor_thread = threading.Thread(
+            target=_supervisor_loop,
+            name="bridge-autostart-supervisor",
+            daemon=True,
+        )
+        _supervisor_thread.start()
+
+
+def stop_supervisor(timeout: float = 4.0) -> None:
+    global _shutting_down, _child_proc, _child_pid
+    with _supervisor_lock:
+        _shutting_down = True
+        _supervisor_stop.set()
+    thread = _supervisor_thread
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=2.0)
+    with _supervisor_lock:
+        tracked_pid = _child_pid if (_child_proc is not None and _child_proc.poll() is None) else 0
+        tracked_proc = _child_proc
+    disk_pid = autostart_pid()
+    target_pid = tracked_pid or 0
+    if not target_pid and disk_pid is not None and is_autostart_process(disk_pid):
+        target_pid = disk_pid
+    descendants = _descendant_pids(target_pid) if target_pid else []
+    if target_pid:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(target_pid), "/T", "/F"],
+                    capture_output=True, text=True, timeout=10,
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                os.kill(target_pid, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if tracked_proc is not None:
+                    if tracked_proc.poll() is not None:
+                        break
+                elif not is_autostart_process(target_pid):
+                    break
+                time.sleep(0.1)
+            if tracked_proc is not None and tracked_proc.poll() is None:
+                try:
+                    tracked_proc.kill()
+                except OSError:
+                    pass
+            elif tracked_proc is None and is_autostart_process(target_pid):
+                try:
+                    os.kill(target_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+    if descendants and os.name != "nt":
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            alive = [p for p in descendants if pid_alive(p) and _is_bridge_related_process(p)]
+            if not alive:
+                break
+            time.sleep(0.1)
+        for cpid in descendants:
+            if pid_alive(cpid) and _is_bridge_related_process(cpid):
+                try:
+                    os.kill(cpid, signal.SIGTERM)
+                except OSError:
+                    pass
+        time.sleep(0.3)
+        for cpid in descendants:
+            if pid_alive(cpid) and _is_bridge_related_process(cpid):
+                try:
+                    os.kill(cpid, signal.SIGKILL)
+                except OSError:
+                    pass
+    if tracked_proc is not None:
+        try:
+            tracked_proc.wait(timeout=1.0)
+        except Exception:
+            pass
+    try:
+        pid_file = pc_file("bridge-autostart.pid")
+        if pid_file.is_file():
+            raw = pid_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if not target_pid or raw == str(target_pid) or not (raw.isdigit() and is_autostart_process(int(raw))):
+                pid_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+    with _supervisor_lock:
+        _child_proc = None
+        _child_pid = 0
+
+
 def tool_status(_args: dict[str, Any]) -> dict[str, Any]:
     token_exists = pc_file("bridge-token.txt").is_file()
     health: dict[str, Any] | None = None
@@ -254,40 +523,73 @@ def tool_status(_args: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_start(_args: dict[str, Any]) -> dict[str, Any]:
-    pid = autostart_pid()
-    if pid is not None and is_autostart_process(pid):
-        return {"already_running": True, "pid": pid}
-    script = pc_file("bridge_autostart.py")
-    kwargs: dict[str, Any] = {
-        "cwd": str(find_repo_root()),
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
-    else:
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen([sys.executable, str(script)], **kwargs)
-    return {"started": True, "pid": proc.pid}
+    global _suppress_auto_start, _shutting_down
+    with _supervisor_lock:
+        _suppress_auto_start = False
+        _shutting_down = False
+        pid = _current_autostart_pid()
+        if pid is None and _child_pid > 0 and _child_proc is not None and _child_proc.poll() is None:
+            pid = _child_pid
+        if pid is not None:
+            return {"already_running": True, "pid": pid}
+        return {"started": True, "pid": _spawn_autostart()}
 
 
 def tool_stop(_args: dict[str, Any]) -> dict[str, Any]:
-    pid = autostart_pid()
-    if pid is None or not is_autostart_process(pid):
+    global _suppress_auto_start, _child_proc, _child_pid
+    with _supervisor_lock:
+        _suppress_auto_start = True
+        pid = _current_autostart_pid()
+        if pid is None and _child_pid > 0 and _child_proc is not None and _child_proc.poll() is None:
+            pid = _child_pid
+    if pid is None:
+        try:
+            pc_file("bridge-autostart.pid").unlink(missing_ok=True)
+        except OSError:
+            pass
         return {"stopped": False, "status": "not_running"}
+    descendants = _descendant_pids(pid) if os.name != "nt" else []
     if os.name == "nt":
         res = subprocess.run(
-            ["taskkill", "/PID", str(pid), "/F"],
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
             capture_output=True, text=True, timeout=10,
         )
         ok = res.returncode == 0
     else:
-        os.kill(pid, signal.SIGTERM)
-        ok = True
+        try:
+            os.kill(pid, signal.SIGTERM)
+            ok = True
+        except OSError:
+            ok = False
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline and is_autostart_process(pid):
+            time.sleep(0.1)
+        if is_autostart_process(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if descendants:
+            time.sleep(0.3)
+            for cpid in descendants:
+                if pid_alive(cpid) and _is_bridge_related_process(cpid):
+                    try:
+                        os.kill(cpid, signal.SIGTERM)
+                    except OSError:
+                        pass
+    with _supervisor_lock:
+        if _child_pid == pid:
+            if _child_proc is not None:
+                try:
+                    _child_proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        _child_proc.kill()
+                        _child_proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            _child_proc = None
+            _child_pid = 0
     try:
         pc_file("bridge-autostart.pid").unlink(missing_ok=True)
     except OSError:
@@ -410,18 +712,34 @@ def handle_message(msg: Any) -> dict[str, Any] | None:
 
 
 def main() -> int:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
-            continue
-        response = handle_message(msg)
-        if response is not None:
-            send(response)
+    def _on_terminate(signum, frame) -> None:
+        raise SystemExit(0)
+
+    for sig_name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_terminate)
+            except Exception:
+                pass
+    start_supervisor()
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+                continue
+            response = handle_message(msg)
+            if response is not None:
+                send(response)
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        stop_supervisor()
     return 0
 
 

@@ -8,9 +8,11 @@ A zero-dependency dual-insurance coordinator & fallback relay for `pc/bridge_ser
 
 ## 1. Deploy to Cloud Run / Antigravity Apps
 
-Set environment variable:
+Set environment variables:
 - `RELAY_TOKEN`: exact token from your PC's `pc/bridge-token.txt` (or dedicated `pc/relay-token.txt`).
-- Recommended Cloud Run settings: `--max-instances=1`, `--timeout=3600` (or default 300s — PC auto-reconnects seamlessly during temporary fallback).
+- `BOOTSTRAP_KEY` *(optional)*: shared secret for zero-touch encrypted bootstrap (`GET/POST /_relay/bootstrap`, defaults to `RELAY_TOKEN`).
+- **Firestore persistence (recommended for true scale-to-zero)**: automatically uses the GCP project's default Firestore database (`ag_relay/state`) via Cloud Run's default service account metadata token, so `cf_url`, `bootstrap_envelope`, and `reconnect_nonce` survive Cloud Run scaling to 0. Set `FIRESTORE_ENABLED=0` to use local `/tmp` only.
+- Recommended Cloud Run settings: `--min-instances=0`, `--max-instances=1`, `--cpu-throttling`, `--timeout=3600`.
 
 Example `gcloud` deploy:
 ```bash
@@ -18,10 +20,19 @@ gcloud run deploy antigravity-remote-relay \
   --source ./relay \
   --region us-central1 \
   --allow-unauthenticated \
+  --min-instances 0 \
   --max-instances 1 \
+  --cpu-throttling \
   --timeout 3600 \
-  --set-env-vars "RELAY_TOKEN=$(cat pc/bridge-token.txt)"
+  --set-env-vars "RELAY_TOKEN=$(cat pc/bridge-token.txt),BOOTSTRAP_KEY=$(cat pc/bootstrap-key.txt 2>/dev/null || cat pc/bridge-token.txt)"
 ```
+
+Endpoints:
+- `GET /_relay/status` — unauthenticated status summary
+- `GET/POST /_relay/endpoint` — Cloudflare URL directory
+- `GET/POST /_relay/bootstrap` — AES-256-GCM encrypted zero-touch pairing envelope (`X-Bootstrap-Auth` HMAC)
+- `POST /_relay/reconnect` — remote Cloudflare reconnect mailbox (notifies PC WS immediately or persists `reconnect_nonce` in Firestore)
+- `GET /_relay/reconnect-state` — read current `reconnect_nonce`
 
 Verify in browser: `https://<your-app>.cloud.run/_relay/status`.
 

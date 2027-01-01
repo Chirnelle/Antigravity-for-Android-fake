@@ -28,6 +28,7 @@ Use the plugin MCP tools (all local, stdlib-only) instead of ad-hoc shell comman
 
 ## Troubleshooting
 
-- Local bridge base: `http://127.0.0.1:8765` (health `/health`, authenticated APIs require `X-Bridge-Token`).
+- Local bridge base: `http://127.0.0.1:19876` (active port also stored in `pc/bridge-port.txt`; health `/health`, authenticated APIs require `X-Bridge-Token`).
+- Lifecycle: Antigravity starts this plugin MCP server on launch; the MCP supervisor starts and maintains `pc/bridge_autostart.py` in real time and stops it when Antigravity closes. Do not register systemd/Startup boot services; `--install-startup` only cleans up legacy boot entries.
 - Runtime state lives under `%LOCALAPPDATA%\AntigravityRemote\` and ignored `pc/` files.
 - Do not run git rollback commands or expose tokens in replies or logs.

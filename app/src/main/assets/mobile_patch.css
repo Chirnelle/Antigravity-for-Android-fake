@@ -572,10 +572,6 @@ html[data-ag-tab="plugins"] body {
 html[data-ag-tab="plugins"][data-ag-market-ready="0"] body > * {
   visibility: hidden !important;
 }
-html[data-ag-tab="plugins"][data-ag-market-detail="1"] body > * {
-  opacity: 0 !important;
-  pointer-events: none !important;
-}
 html[data-ag-tab="plugins"] [data-ag-market-hidden="1"],
 html[data-ag-tab="plugins"] [data-testid="plugins-section-header"],
 html[data-ag-tab="plugins"] [data-testid="customizations_tab_toggle_button"] {

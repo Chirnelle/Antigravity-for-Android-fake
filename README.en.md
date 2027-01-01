@@ -54,7 +54,7 @@ An Android native shell + **Linux / Windows cross-platform** host bridge toolkit
   - **Cloudflare primary**: carries all normal remote traffic for free with zero hourly quota limits.
   - **FCM + Cloud Run dual delivery**: whenever Cloudflare becomes ready, publishes the URL via both FCM push and a ~50 ms `POST /_relay/endpoint` call to Cloud Run (zero persistent WebSocket during normal operation so Cloud Run scales to 0).
   - **Seamless fallback & auto-recovery**: if Cloudflare fails to connect or drops, PC temporarily launches `pc/relay_client.py` to tunnel through Cloud Run while retrying Cloudflare with exponential backoff (`15s → 300s`). Once Cloudflare recovers, PC dual-delivers the new URL, waits a 15 s handoff grace period, and closes the Cloud Run WebSocket.
-  - **Cross-platform autostart**: `--install-startup` registers a silent `.vbs` entry on Windows or a `systemd --user` service (with XDG `.desktop` fallback) on Linux.
+  - **Auto-start and real-time supervision with Antigravity**: the bundled plugin MCP server starts `pc/bridge_autostart.py` when Antigravity opens and continuously supervises it, restarting crashed subprocesses automatically; when Antigravity closes (or the MCP is killed), an owner-PID watchdog shuts the bridge down cleanly. No systemd/login boot startup is registered.
 - **One-click self-hosted Firebase setup** (`pc/setup_firebase.py` / `pc/setup_firebase.cmd` / `pc/setup_firebase.sh`)
   - Creates a dedicated Firebase project and Android app under each user's own Google account, plus a sanitized client config and least-privilege FCM sender service account.
 - **Self-hosted FCM push & presence** (`pc/fcm_push.py` / `pc/presence.py`)
@@ -148,8 +148,8 @@ The two main links are independent yet work together:
 Helper commands:
 
 ```powershell
-python pc\bridge_autostart.py                  # Run the supervisor loop in foreground
-python pc\bridge_autostart.py --install-startup # Register a windowless Windows logon startup entry
+python pc\bridge_autostart.py                  # Run the supervisor loop in foreground (auto-started by plugin MCP when Antigravity opens)
+python pc\bridge_autostart.py --install-startup # Clean up legacy boot/login entries (now auto-started with Antigravity via plugin MCP)
 python pc\bridge_autostart.py --status          # Show tunnel mode and current URL
 python pc\bridge_autostart.py --no-tunnel       # Run LAN-only Bridge without a tunnel
 ```
@@ -317,8 +317,8 @@ adb shell am start -W -n com.antigravity.remoteapp/.MainActivity
 - **Start PC Bridge supervisor and pair once**:
   ```bash
   # Linux (use `python` on Windows)
-  python3 pc/bridge_autostart.py --install-startup   # Optional: register logon autostart
-  python3 pc/bridge_autostart.py                     # Auto-picks port 19876 (backup 19877)
+  python3 pc/bridge_autostart.py --install-startup   # Optional: clean up legacy boot/login entries (auto-starts when Antigravity opens)
+  python3 pc/bridge_autostart.py                     # Manual foreground start (normally unnecessary when opened via Antigravity)
   python3 pc/open_pair_window.py                     # In a second terminal: opens 120s LAN pair window
   ```
   Open the Android app on the same Wi-Fi within 120 seconds; it automatically discovers `http://<PC-LAN-IP>:19876` and exchanges the one-time pairing code for an encrypted token.

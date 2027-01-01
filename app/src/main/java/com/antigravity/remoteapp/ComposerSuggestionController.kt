@@ -75,6 +75,7 @@ internal class ComposerSuggestionController(private val context: Context, privat
         Item("", "grill-me", "Interview me to align on a plan.", "/grill-me "),
         Item("", "teamwork", "Invoke a team of agents to autonomously tackle large projects.", "/teamwork ")
     )
+    private val localPcBridgeItem = Item("Local", "pc_bridge", "Reconnect PC Bridge on your computer.", "/pc_bridge")
     private val fallbackMentions = listOf(
         Item("Browse", "Rules", "Browse rules", "", category = true),
         Item("Browse", "Conversation", "Search conversations", "", category = true)
@@ -206,13 +207,24 @@ internal class ComposerSuggestionController(private val context: Context, privat
         // The official answer for exactly this query wins (already filtered by the page). Until it
         // arrives, filter the official unfiltered list for this trigger/category, else the fallback.
         val live = liveCache[currentKey()]
-        val filtered: List<Item> = if (live != null) {
+        val baseFiltered: List<Item> = if (live != null) {
             live.take(40)
         } else {
             val base: List<Item> = liveCache["$tokenChar|${tokenCategory.lowercase()}|"]
                 ?: if (tokenCategory.isNotEmpty()) emptyList() else ((if (tokenChar == "/") commands else mentions) ?: emptyList())
             val q = tokenQuery.trim().lowercase()
             base.filter { q.isEmpty() || it.label.lowercase().contains(q) || it.desc.lowercase().contains(q) }.take(40)
+        }
+        val filtered: List<Item> = if (tokenChar == "/" && tokenCategory.isEmpty()) {
+            val q = tokenQuery.trim().lowercase()
+            val showLocal = q.isEmpty() || "pc_bridge".contains(q) || localPcBridgeItem.desc.lowercase().contains(q)
+            if (showLocal && baseFiltered.none { it.label.equals("pc_bridge", ignoreCase = true) }) {
+                listOf(localPcBridgeItem) + baseFiltered.take(39)
+            } else {
+                baseFiltered
+            }
+        } else {
+            baseFiltered
         }
         if (filtered.isEmpty()) { dismiss(); return }
         val dark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES

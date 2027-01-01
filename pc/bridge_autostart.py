@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Silent auto-start watcher for Antigravity PC Bridge with Cloudflare + Cloud Run dual insurance.
+"""Auto-start watcher for Antigravity PC Bridge with Cloudflare + Cloud Run dual insurance.
+
+Lifecycle is managed in real time by the bundled Antigravity plugin MCP server:
+- starts when Antigravity opens and restarts if the watcher crashes;
+- exits cleanly when Antigravity closes (or when its MCP owner PID disappears).
 
 Monitors whether Antigravity is running AND logged in on Windows or Linux:
 - Strictly gated on Antigravity login state (never retries tunnels when not logged in).
@@ -16,10 +20,16 @@ Monitors whether Antigravity is running AND logged in on Windows or Linux:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
 import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -36,9 +46,12 @@ PUBLIC_URL_FILE = SCRIPT_DIR / "bridge-public-url.txt"
 CF_TOKEN_FILE = SCRIPT_DIR / "cloudflared-token.txt"
 RELAY_URL_FILE = SCRIPT_DIR / "relay-url.txt"
 RELAY_TOKEN_FILE = SCRIPT_DIR / "relay-token.txt"
+BOOTSTRAP_KEY_FILE = SCRIPT_DIR / "bootstrap-key.txt"
 PORT_FILE = SCRIPT_DIR / "bridge-port.txt"
 PID_FILE = SCRIPT_DIR / "bridge-autostart.pid"
-POLL_SECONDS = 2.5
+RECONNECT_FLAG_FILE = SCRIPT_DIR / "bridge-reconnect.request"
+RECONNECT_UDP_PORT = 45878
+POLL_SECONDS = 1.5
 BRIDGE_PORT = 19876
 BRIDGE_BACKUP_PORT = 19877
 CF_STARTUP_GRACE_SECONDS = 12.0
@@ -46,14 +59,21 @@ CF_HEALTH_CHECK_INTERVAL = 30.0
 CF_RETRY_MIN_SECONDS = 15.0
 CF_RETRY_MAX_SECONDS = 300.0
 RELAY_HANDOFF_GRACE_SECONDS = 15.0
+RELAY_IDLE_TIMEOUT_SECONDS = 90
+RELAY_IDLE_COOLDOWN_SECONDS = 300.0
+FIRESTORE_POLL_INTERVAL_SECONDS = 45.0
 
 _login_cache_lock = threading.Lock()
 _login_cache: dict[str, object] = {"at": 0.0, "value": False}
+_wake_event = threading.Event()
+_sig_reconnect_pending = False
+_shutdown_requested = False
+OWNER_PID = os.environ.get("AG_BRIDGE_OWNER_PID", "").strip()
 
 
 def _scripts_mtime() -> float:
     mt = 0.0
-    for name in ("bridge_server.py", "automations_store.py"):
+    for name in ("bridge_server.py", "automations_store.py", "overview_store.py", "plugins_store.py"):
         p = SCRIPT_DIR / name
         try:
             if p.is_file():
@@ -61,6 +81,62 @@ def _scripts_mtime() -> float:
         except Exception:
             pass
     return mt
+
+
+def _process_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000 | 0x00100000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+    except Exception:
+        return False
+    try:
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.is_file():
+            rest = stat_path.read_text(encoding="utf-8", errors="ignore").rsplit(")", 1)[-1].strip()
+            if rest.startswith("Z"):
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def _owner_alive() -> bool:
+    if not OWNER_PID.isdigit():
+        return True
+    pid = int(OWNER_PID)
+    if pid <= 0:
+        return True
+    if not _process_alive(pid):
+        return False
+    if sys.platform != "win32":
+        try:
+            cmd_path = Path(f"/proc/{pid}/cmdline")
+            if cmd_path.is_file():
+                raw = cmd_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                if "remote_bridge_mcp" not in raw:
+                    return False
+        except Exception:
+            pass
+    return True
 
 
 def _is_port_free(port: int) -> bool:
@@ -323,6 +399,96 @@ def _terminate_proc(proc: subprocess.Popen | None) -> None:
             pass
 
 
+def _is_private_reconnect_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+        return ip.is_private or ip.is_loopback or (
+            isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10")
+        )
+    except Exception:
+        return False
+
+
+def _request_reconnect(reason: str = "") -> None:
+    try:
+        RECONNECT_FLAG_FILE.write_text(f"{int(time.time())}:{reason}\n", encoding="utf-8")
+    except Exception:
+        pass
+    _wake_event.set()
+
+
+def _consume_reconnect_request() -> bool:
+    global _sig_reconnect_pending
+    pending = _sig_reconnect_pending
+    _sig_reconnect_pending = False
+    try:
+        if RECONNECT_FLAG_FILE.exists():
+            RECONNECT_FLAG_FILE.unlink(missing_ok=True)
+            pending = True
+    except Exception:
+        pass
+    return pending
+
+
+def _start_reconnect_udp_listener(token_getter) -> None:
+    import socket
+
+    def _loop() -> None:
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.settimeout(1.0)
+            sock.bind(("0.0.0.0", RECONNECT_UDP_PORT))
+        except Exception:
+            if sock:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            return
+        while True:
+            try:
+                data, addr = sock.recvfrom(512)
+            except socket.timeout:
+                continue
+            except Exception:
+                time.sleep(0.5)
+                continue
+            try:
+                peer_ip = addr[0]
+                if not _is_private_reconnect_ip(peer_ip):
+                    continue
+                msg = data.decode("utf-8", errors="ignore").strip()
+                parts = msg.split()
+                if len(parts) != 3 or parts[0] != "AG_BRIDGE_RECONNECT":
+                    continue
+                ts_raw, mac = parts[1], parts[2].lower()
+                ts_val = int(ts_raw)
+                now_ms = int(time.time() * 1000)
+                if abs(now_ms - ts_val) > 120_000:
+                    continue
+                token = (token_getter() or "").strip()
+                if not token:
+                    continue
+                expected = hmac.new(
+                    token.encode("utf-8"),
+                    f"ag-bridge-reconnect:{ts_val}".encode("utf-8"),
+                    "sha256",
+                ).hexdigest()
+                if not hmac.compare_digest(mac, expected):
+                    continue
+                _request_reconnect("udp")
+                try:
+                    sock.sendto(b"AG_BRIDGE_RECONNECT_ACK", addr)
+                except Exception:
+                    pass
+            except Exception:
+                continue
+
+    threading.Thread(target=_loop, name="bridge-reconnect-udp", daemon=True).start()
+
+
 def _wait_tunnel_ready(url: str, timeout: float = 18) -> bool:
     """Poll /health until the quick tunnel answers (any HTTP response counts as ready)."""
     import urllib.request
@@ -516,6 +682,178 @@ def _push_tunnel_url_via_fcm(
     threading.Thread(target=_worker, name="fcm-tunnel-sync", daemon=True).start()
 
 
+_fs_token_cache: dict[str, object] = {"token": "", "exp": 0.0, "project_id": ""}
+
+
+def _read_bootstrap_key() -> str:
+    env_k = os.environ.get("AG_BOOTSTRAP_KEY", "").strip()
+    if env_k:
+        return env_k
+    if BOOTSTRAP_KEY_FILE.is_file():
+        k = BOOTSTRAP_KEY_FILE.read_text(encoding="utf-8", errors="ignore").strip()
+        if k:
+            return k
+    return _read_relay_token() or ensure_token()
+
+
+def _encrypt_bootstrap_envelope(key_str: str, payload: dict) -> dict | None:
+    if not key_str:
+        return None
+    aes_key = hashlib.sha256(("ag-bootstrap-v1:" + key_str).encode("utf-8")).digest()
+    iv = os.urandom(12)
+    aad = b"ag-bootstrap-v1"
+    plaintext = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ct: bytes | None = None
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore
+
+        ct = AESGCM(aes_key).encrypt(iv, plaintext, aad)
+    except Exception:
+        try:
+            from Crypto.Cipher import AES  # type: ignore
+
+            cipher = AES.new(aes_key, AES.MODE_GCM, nonce=iv)
+            cipher.update(aad)
+            c, tag = cipher.encrypt_and_digest(plaintext)
+            ct = c + tag
+        except Exception:
+            return None
+    return {
+        "v": 1,
+        "iv": base64.b64encode(iv).decode("ascii"),
+        "ct": base64.b64encode(ct).decode("ascii"),
+        "updated_at": int(time.time()),
+    }
+
+
+def _publish_bootstrap_envelope(relay_url: str, cf_url: str = "", lan_url: str = "") -> bool:
+    """Uploads an AES-256-GCM encrypted pairing envelope to Cloud Run POST /_relay/bootstrap."""
+    import urllib.request
+
+    if not relay_url or not relay_url.startswith(("https://", "http://")):
+        return False
+    relay_tok = _read_relay_token()
+    boot_key = _read_bootstrap_key()
+    if not relay_tok or not boot_key:
+        return False
+    fcm_cfg = None
+    fcm_cfg_file = SCRIPT_DIR / "fcm-client-config.json"
+    if fcm_cfg_file.is_file():
+        try:
+            fcm_cfg = json.loads(fcm_cfg_file.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            fcm_cfg = None
+    payload = {
+        "bridge_token": ensure_token(),
+        "cf_url": cf_url.rstrip("/") if cf_url else "",
+        "lan_url": lan_url.rstrip("/") if lan_url else "",
+        "relay_url": relay_url.rstrip("/"),
+        "fcm_client_config": fcm_cfg,
+    }
+    envelope = _encrypt_bootstrap_envelope(boot_key, payload)
+    if envelope is None:
+        return False
+    req = urllib.request.Request(
+        relay_url.rstrip("/") + "/_relay/bootstrap",
+        data=json.dumps(envelope, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "X-Relay-Token": relay_tok,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def _get_firestore_access_token() -> tuple[str, str]:
+    """Mint a cached Google OAuth token (datastore scope) from pc/fcm-service-account.json."""
+    now = time.time()
+    if _fs_token_cache["token"] and now < float(_fs_token_cache["exp"]) - 60.0:
+        return str(_fs_token_cache["project_id"]), str(_fs_token_cache["token"])
+    sa_file = SCRIPT_DIR / "fcm-service-account.json"
+    if not sa_file.is_file():
+        return "", ""
+    try:
+        import urllib.parse
+        import urllib.request
+        from cryptography.hazmat.primitives import hashes, serialization  # type: ignore
+        from cryptography.hazmat.primitives.asymmetric import padding  # type: ignore
+
+        sa = json.loads(sa_file.read_text(encoding="utf-8"))
+        project_id = str(sa.get("project_id") or "").strip()
+        client_email = str(sa.get("client_email") or "").strip()
+        private_key_pem = str(sa.get("private_key") or "").strip()
+        token_uri = str(sa.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+        if not (project_id and client_email and private_key_pem):
+            return "", ""
+
+        def _b64u(raw: bytes) -> str:
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+        iat = int(now)
+        hdr = _b64u(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+        clm = _b64u(json.dumps({
+            "iss": client_email,
+            "scope": "https://www.googleapis.com/auth/datastore",
+            "aud": token_uri,
+            "iat": iat,
+            "exp": iat + 3600,
+        }, separators=(",", ":")).encode("utf-8"))
+        signing_input = f"{hdr}.{clm}".encode("ascii")
+        key = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
+        sig = key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+        assertion = f"{hdr}.{clm}.{_b64u(sig)}"
+        body = urllib.parse.urlencode({
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": assertion,
+        }).encode("ascii")
+        req = urllib.request.Request(
+            token_uri,
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tok = str(data.get("access_token") or "")
+        expires_in = int(data.get("expires_in") or 3600)
+        if tok:
+            _fs_token_cache["token"] = tok
+            _fs_token_cache["exp"] = now + expires_in
+            _fs_token_cache["project_id"] = project_id
+            return project_id, tok
+    except Exception:
+        pass
+    return "", ""
+
+
+def _poll_firestore_reconnect_nonce() -> str:
+    """Zero-Cloud-Run-cost check of Firestore ag_relay/state for remote reconnect_nonce."""
+    import urllib.request
+
+    project_id, tok = _get_firestore_access_token()
+    if not project_id or not tok:
+        return ""
+    url = f"https://firestore.googleapis.com/v1/projects/{project_id}/databases/(default)/documents/ag_relay/state"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=3.5) as resp:
+            if not (200 <= resp.status < 300):
+                return ""
+            doc = json.loads(resp.read().decode("utf-8"))
+        raw_state = doc.get("fields", {}).get("state_json", {}).get("stringValue", "")
+        if not raw_state:
+            return ""
+        parsed = json.loads(raw_state)
+        return str(parsed.get("reconnect_nonce") or "").strip()
+    except Exception:
+        return ""
+
+
 def _deliver_endpoint_dual(
     *,
     active_url: str,
@@ -544,6 +882,12 @@ def _deliver_endpoint_dual(
             name="relay-endpoint-sync",
             daemon=True,
         ).start()
+        threading.Thread(
+            target=_publish_bootstrap_envelope,
+            args=(relay_url, cf_url, ""),
+            name="relay-bootstrap-sync",
+            daemon=True,
+        ).start()
 
 
 def _watch_tunnel_output(proc: subprocess.Popen, on_ready_url) -> None:
@@ -567,83 +911,81 @@ def _watch_tunnel_output(proc: subprocess.Popen, on_ready_url) -> None:
         pass
 
 
-def _install_linux_startup_task() -> int:
-    python = Path(sys.executable).resolve()
-    script = Path(__file__).resolve()
-    exec_line = f'ExecStart="{python}" "{script}"'
-    unit_dir = Path.home() / ".config" / "systemd" / "user"
-    unit_dir.mkdir(parents=True, exist_ok=True)
-    unit_name = "antigravity-remote-bridge.service"
-    unit_path = unit_dir / unit_name
-    unit_text = (
-        "[Unit]\n"
-        "Description=Antigravity Remote Bridge AutoStart\n"
-        "After=network-online.target\n"
-        "Wants=network-online.target\n"
-        "\n"
-        "[Service]\n"
-        "Type=simple\n"
-        f"{exec_line}\n"
-        "Restart=on-failure\n"
-        "RestartSec=5\n"
-        "\n"
-        "[Install]\n"
-        "WantedBy=default.target\n"
-    )
-    unit_path.write_text(unit_text, encoding="utf-8")
-    try:
-        reload = subprocess.run(
-            ["systemctl", "--user", "daemon-reload"],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        enable = subprocess.run(
-            ["systemctl", "--user", "enable", "--now", unit_name],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        if reload.returncode == 0 and enable.returncode == 0:
-            print(f"Installed systemd --user service: {unit_path}")
-            return 0
-    except Exception:
-        pass
-
-    autostart_dir = Path.home() / ".config" / "autostart"
-    autostart_dir.mkdir(parents=True, exist_ok=True)
-    desktop_path = autostart_dir / "antigravity-remote-bridge.desktop"
-    desktop_text = (
-        "[Desktop Entry]\n"
-        "Type=Application\n"
-        "Name=Antigravity Remote Bridge AutoStart\n"
-        f'Exec="{python}" "{script}"\n'
-        "Terminal=false\n"
-        "Hidden=false\n"
-        "X-GNOME-Autostart-enabled=true\n"
-    )
-    desktop_path.write_text(desktop_text, encoding="utf-8")
-    print(f"Installed XDG autostart entry: {desktop_path}")
-    return 0
-
-
 def install_startup_task() -> int:
+    """Remove legacy boot/login startup entries; bridge lifecycle is now plugin-managed.
+
+    The bundled Antigravity plugin MCP server starts and supervises pc/bridge_autostart.py
+    in real time whenever Antigravity opens, and stops it when Antigravity closes. This
+    command is kept for compatibility and cleans up old systemd/XDG/Windows Startup entries
+    instead of registering boot-time startup.
+    """
+    removed: list[str] = []
     if sys.platform.startswith("linux"):
-        return _install_linux_startup_task()
-    if sys.platform != "win32":
-        print("Startup install is only supported on Windows or Linux.")
-        return 1
-    appdata = os.environ.get("APPDATA", "").strip()
-    if not appdata:
-        print("APPDATA not set.", file=sys.stderr)
-        return 1
-    startup_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-    startup_dir.mkdir(parents=True, exist_ok=True)
-    pythonw = _find_pythonw()
-    script = str(Path(__file__).resolve())
-    vbs_path = startup_dir / "AntigravityBridgeAutoStart.vbs"
-    vbs = (
-        'Set WshShell = CreateObject("WScript.Shell")\n'
-        f'WshShell.Run """{pythonw}"" ""{script}""", 0, False\n'
+        unit_name = "antigravity-remote-bridge.service"
+        unit_dir = Path.home() / ".config" / "systemd" / "user"
+        unit_path = unit_dir / unit_name
+        wants_path = unit_dir / "default.target.wants" / unit_name
+        if unit_path.is_file() or wants_path.exists():
+            try:
+                subprocess.run(
+                    ["systemctl", "--user", "disable", "--now", unit_name],
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+            except Exception:
+                pass
+            for entry in (wants_path, unit_path):
+                try:
+                    if entry.is_symlink() or entry.is_file():
+                        entry.unlink(missing_ok=True)
+                        removed.append(str(entry))
+                except Exception:
+                    pass
+            try:
+                subprocess.run(
+                    ["systemctl", "--user", "daemon-reload"],
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+            except Exception:
+                pass
+        desktop_path = Path.home() / ".config" / "autostart" / "antigravity-remote-bridge.desktop"
+        try:
+            if desktop_path.exists():
+                desktop_path.unlink(missing_ok=True)
+                removed.append(str(desktop_path))
+        except Exception:
+            pass
+        try:
+            subprocess.run(
+                ["loginctl", "disable-linger"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+        except Exception:
+            pass
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            vbs_path = (
+                Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+                / "AntigravityBridgeAutoStart.vbs"
+            )
+            try:
+                if vbs_path.exists():
+                    vbs_path.unlink(missing_ok=True)
+                    removed.append(str(vbs_path))
+            except Exception:
+                pass
+    else:
+        print("Plugin-managed auto-start is supported on Windows and Linux.")
+        return 0
+    if removed:
+        print("Removed legacy boot/login startup entries:")
+        for entry in removed:
+            print(f"  - {entry}")
+    print(
+        "Antigravity Remote Bridge now auto-starts and is maintained in real time by the "
+        "bundled plugin MCP server whenever Antigravity opens; no boot/login startup entry "
+        "is needed."
     )
-    vbs_path.write_text(vbs, encoding="utf-8")
-    print(f"Installed silent logon startup entry: {vbs_path}")
     return 0
 
 
@@ -703,7 +1045,7 @@ def main() -> int:
         description="Auto-start Antigravity PC Bridge with Cloudflare primary + Cloud Run/FCM dual insurance."
     )
     parser.add_argument("--install-startup", action="store_true",
-                        help="Register silent logon Startup entry (Windows Startup / Linux systemd --user) and exit")
+                        help="Clean up legacy boot/login startup entries; bridge auto-starts with Antigravity via plugin MCP")
     parser.add_argument("--status", action="store_true",
                         help="Print current watcher, login gate, Cloudflare and Cloud Run status")
     parser.add_argument("--no-tunnel", action="store_true",
@@ -727,6 +1069,30 @@ def main() -> int:
 
     ensure_token()
     PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+
+    def _on_sigusr1(signum, frame) -> None:
+        global _sig_reconnect_pending
+        _sig_reconnect_pending = True
+        _wake_event.set()
+
+    def _on_shutdown(signum, frame) -> None:
+        global _shutdown_requested
+        _shutdown_requested = True
+        _wake_event.set()
+
+    if hasattr(signal, "SIGUSR1"):
+        try:
+            signal.signal(signal.SIGUSR1, _on_sigusr1)
+        except Exception:
+            pass
+    for sig_name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_shutdown)
+            except Exception:
+                pass
+    _start_reconnect_udp_listener(ensure_token)
     active_port = _select_bridge_port(args.port, args.backup_port, ensure_token())
     bridge_proc: subprocess.Popen | None = None
     cf_proc: subprocess.Popen | None = None
@@ -756,7 +1122,12 @@ def main() -> int:
         "next_retry_at": 0.0,
     }
     relay_stop_after = 0.0
+    relay_idle_until = 0.0
+    last_fs_poll_at = 0.0
+    last_fs_nonce: str | None = None
+    bootstrap_synced = False
     was_active = False
+    last_reconnect_at = 0.0
 
     def _on_cf_ready(new_url: str) -> None:
         r_url = "" if args.no_tunnel else _read_relay_url()
@@ -777,7 +1148,32 @@ def main() -> int:
 
     try:
         while True:
+            if _shutdown_requested or not _owner_alive():
+                break
             now = time.monotonic()
+            if _consume_reconnect_request() and (now - last_reconnect_at >= 2.0):
+                last_reconnect_at = now
+                relay_idle_until = 0.0
+                _terminate_proc(cf_proc)
+                cf_proc = None
+                _terminate_proc(relay_proc)
+                relay_proc = None
+                _terminate_proc(bridge_proc)
+                bridge_proc = None
+                last_instance = ""
+                relay_stop_after = 0.0
+                with state_lock:
+                    cf_state["url"] = ""
+                    cf_state["healthy"] = False
+                    cf_state["started_at"] = 0.0
+                    cf_state["last_check_at"] = 0.0
+                    cf_state["fail_streak"] = 0
+                    cf_state["retry_backoff"] = CF_RETRY_MIN_SECONDS
+                    cf_state["next_retry_at"] = 0.0
+                try:
+                    TUNNEL_URL_FILE.unlink(missing_ok=True)
+                except Exception:
+                    pass
             inst = _antigravity_instance_id()
             ag_ready = bool(inst) and (args.allow_unlogged or is_antigravity_logged_in())
             bridge_alive = bridge_proc is not None and bridge_proc.poll() is None
@@ -937,15 +1333,44 @@ def main() -> int:
                 cf_still_booting = bool(cloudflared_bin and cf_alive and (now - cf_started_at < CF_STARTUP_GRACE_SECONDS))
                 need_relay_fallback = bool(relay_url and RELAY_SCRIPT.is_file()) and (not cf_healthy_now) and (not cf_still_booting)
 
+                if relay_url and not bootstrap_synced and bridge_alive:
+                    bootstrap_synced = True
+                    threading.Thread(
+                        target=_publish_bootstrap_envelope,
+                        args=(relay_url, str(cf_state.get("url") or ""), ""),
+                        name="relay-bootstrap-init",
+                        daemon=True,
+                    ).start()
+
+                if relay_url and (now - last_fs_poll_at >= FIRESTORE_POLL_INTERVAL_SECONDS):
+                    last_fs_poll_at = now
+                    nonce = _poll_firestore_reconnect_nonce()
+                    if nonce:
+                        if last_fs_nonce is None:
+                            last_fs_nonce = nonce
+                        elif nonce != last_fs_nonce:
+                            last_fs_nonce = nonce
+                            relay_idle_until = 0.0
+                            _request_reconnect("firestore_mailbox")
+
+                if relay_proc is not None and relay_proc.poll() is not None:
+                    rc = relay_proc.returncode
+                    relay_proc = None
+                    relay_alive = False
+                    if rc == 0 and need_relay_fallback:
+                        # Clean idle exit from relay_client.py: let Cloud Run scale to 0 until woken.
+                        relay_idle_until = now + RELAY_IDLE_COOLDOWN_SECONDS
+
                 if need_relay_fallback:
                     relay_stop_after = 0.0
-                    if not relay_alive:
+                    if not relay_alive and now >= relay_idle_until:
                         relay_proc = subprocess.Popen(
                             [
                                 _find_python_console(),
                                 str(RELAY_SCRIPT),
                                 "--relay-url", relay_url,
                                 "--local-port", str(active_port),
+                                "--idle-timeout", str(RELAY_IDLE_TIMEOUT_SECONDS),
                             ],
                             cwd=str(SCRIPT_DIR),
                             stdout=subprocess.DEVNULL,
@@ -969,11 +1394,12 @@ def main() -> int:
                         relay_proc = None
                         relay_stop_after = 0.0
             else:
-                # Require 3 consecutive misses (~7.5s) while running to ride out brief Antigravity restarts
+                # Require 3 consecutive misses (~4.5s) while running to ride out brief Antigravity restarts
                 # without killing the bridge; if Antigravity process itself exited, stop immediately.
                 not_ready_streak += 1
                 if inst and was_active and not_ready_streak < 3:
-                    time.sleep(POLL_SECONDS)
+                    _wake_event.clear()
+                    _wake_event.wait(POLL_SECONDS)
                     continue
                 # Antigravity is NOT running or NOT logged in: stop everything, zero background retries.
                 last_instance = ""
@@ -1007,7 +1433,8 @@ def main() -> int:
                 except Exception:
                     pass
 
-            time.sleep(POLL_SECONDS)
+            _wake_event.clear()
+            _wake_event.wait(POLL_SECONDS)
     except KeyboardInterrupt:
         pass
     finally:
@@ -1016,6 +1443,15 @@ def main() -> int:
         _terminate_proc(bridge_proc)
         try:
             TUNNEL_URL_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            if PID_FILE.is_file() and PID_FILE.read_text(encoding="utf-8", errors="ignore").strip() == str(os.getpid()):
+                PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            RECONNECT_FLAG_FILE.unlink(missing_ok=True)
         except Exception:
             pass
     return 0

@@ -65,8 +65,7 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
     var onRequestBridgeReconnect: (() -> Unit)? = null
     var onUiPluginsUpdated: ((List<UiPluginEntry>) -> Unit)? = null
     var onOpenUiPlugin: ((UiPluginEntry) -> Unit)? = null
-    var onMarketDetailAddClicked: (() -> Unit)? = null
-    var onMarketDetailClosed: (() -> Unit)? = null
+    var onMarketBackRequested: (() -> Unit)? = null
 
     var palette: ShellPalette = ShellPalette.of(false)
         set(value) {
@@ -96,11 +95,7 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
 
     // Detail / Editor state
     private var currentPluginObj: JSONObject? = null
-    private var marketDetailActive: Boolean = false
-    private var marketDetailObj: JSONObject? = null
-    private var marketAddBtn: TextView? = null
-    private var marketAddInProgress: Boolean = false
-    private var preAddPluginIds: Set<String> = emptySet()
+    private var webMarketDetailActive: Boolean = false
     private var editorTitle: String = ""
     private var editorRelPath: String = ""
     private var editorKind: String = ""
@@ -197,7 +192,7 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
                 if (primaryTab == PrimaryTab.INSTALLED) {
                     setPrimaryTab(PrimaryTab.MARKETPLACE)
                 } else {
-                    setPrimaryTab(PrimaryTab.INSTALLED)
+                    onMarketBackRequested?.invoke() ?: setPrimaryTab(PrimaryTab.INSTALLED)
                 }
             }
         }
@@ -439,11 +434,7 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
     fun back(): Boolean {
         activeDevicePopup?.dismiss()
         if (primaryTab == PrimaryTab.MARKETPLACE) {
-            if (marketDetailActive) {
-                closeMarketPluginDetail()
-                return true
-            }
-            setPrimaryTab(PrimaryTab.INSTALLED)
+            onMarketBackRequested?.invoke() ?: setPrimaryTab(PrimaryTab.INSTALLED)
             return true
         }
         return when (subPage) {
@@ -463,207 +454,19 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
         }
     }
 
-    // ---- Native Marketplace Plugin Detail Overlay ----
+    // ---- Web Marketplace Detail Navigation State ----
 
-    private var currentMarketDetailKey: String = ""
+    fun isWebMarketDetailActive(): Boolean = primaryTab == PrimaryTab.MARKETPLACE && webMarketDetailActive
 
-    fun showMarketPluginDetail(detail: JSONObject) {
-        if (detail.optBoolean("cancelled", false)) {
-            closeMarketPluginDetail(notifyWeb = false)
-            return
-        }
-        if (primaryTab != PrimaryTab.MARKETPLACE) return
-        val wasActive = marketDetailActive
-        val slug = detail.optString("slug", "").trim()
-        val name = detail.optString("name", "").trim()
-        val merged = mergeMarketWithLocalPlugin(detail, slug, name)
-        val key = slug.ifBlank { name.lowercase() }
-        val isNewPlugin = !wasActive || (key.isNotBlank() && key != currentMarketDetailKey)
-        currentMarketDetailKey = key
-        marketDetailActive = true
-        marketDetailObj = merged
-        setBackgroundColor(Color.WHITE)
-        bodyHost.visibility = View.VISIBLE
-        listScroll.visibility = View.GONE
-        detailScroll.visibility = View.VISIBLE
-        editorCol.visibility = View.GONE
-        createScroll.visibility = View.GONE
-        pinnedSearchRow.visibility = View.GONE
-        renderPluginOverview(merged, isMarketPreview = true)
-        if (isNewPlugin) {
-            detailScroll.scrollTo(0, 0)
-        }
+    fun setWebMarketDetailActive(active: Boolean) {
+        if (webMarketDetailActive == active) return
+        webMarketDetailActive = active
+        updatePrimaryTabStyles()
     }
 
-    private fun mergeMarketWithLocalPlugin(detail: JSONObject, slug: String, name: String): JSONObject {
-        val out = JSONObject(detail.toString())
-        val local = findLocalPlugin(slug, name) ?: return out
-        out.put("isAdded", true)
-        if (out.optString("id", "").isBlank()) out.put("id", local.optString("id", ""))
-        if (out.optString("logoAssetPath", "").isBlank()) out.put("logoAssetPath", local.optString("logoAssetPath", ""))
-        if (out.optString("logoUrl", "").isBlank()) out.put("logoUrl", local.optString("logoUrl", ""))
-        if (out.optString("description", "").isBlank()) out.put("description", local.optString("description", ""))
-        if (out.optString("version", "").isBlank()) out.put("version", local.optString("version", ""))
-        if (out.optString("readmeRelPath", "").isBlank()) out.put("readmeRelPath", local.optString("readmeRelPath", ""))
-        val arrayFields = listOf("suggestedPrompts", "skills", "rules", "uiPlugins", "mcpServers", "readmeVariants")
-        for (f in arrayFields) {
-            val existing = out.optJSONArray(f)
-            val locArr = local.optJSONArray(f)
-            if ((existing == null || existing.length() == 0) && locArr != null && locArr.length() > 0) {
-                out.put(f, locArr)
-            }
-        }
-        if (out.optJSONObject("contextUsage") == null && local.optJSONObject("contextUsage") != null) {
-            out.put("contextUsage", local.optJSONObject("contextUsage"))
-        }
-        return out
-    }
-
-    fun closeMarketPluginDetail(notifyWeb: Boolean = true) {
-        if (!marketDetailActive) return
-        marketDetailActive = false
-        currentMarketDetailKey = ""
-        marketDetailObj = null
-        marketAddBtn = null
-        marketAddInProgress = false
-        if (primaryTab == PrimaryTab.MARKETPLACE) {
-            setBackgroundColor(Color.TRANSPARENT)
-            bodyHost.visibility = View.GONE
-        }
-        if (notifyWeb) {
-            onMarketDetailClosed?.invoke()
-        }
-    }
-
-    fun onMarketAddResult(res: JSONObject) {
-        val added = res.optBoolean("added", false)
-        val name = res.optString("name", marketDetailObj?.optString("name", "") ?: "")
-        val slug = res.optString("slug", marketDetailObj?.optString("slug", "") ?: "")
-        marketAddInProgress = false
-        if (added) {
-            marketDetailObj?.put("isAdded", true)
-            marketDetailObj?.put("isAdding", false)
-            updateMarketAddButtonState(isAdded = true, isAdding = false)
-            syncAndEnableNewlyAddedPlugin(slug, name, attempt = 0)
-        } else {
-            val err = res.optString("error", "")
-            if (err.isNotBlank()) {
-                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
-                updateMarketAddButtonState(isAdded = false, isAdding = false)
-            } else {
-                // Still poll PC inventory in case installation succeeded in background
-                syncAndEnableNewlyAddedPlugin(slug, name, attempt = 0)
-            }
-        }
-    }
-
-    private fun updateMarketAddButtonState(isAdded: Boolean, isAdding: Boolean) {
-        val btn = marketAddBtn ?: return
-        when {
-            isAdded -> {
-                btn.text = "✓ Added"
-                btn.setTextColor(Color.parseColor("#137333"))
-                btn.background = pillBg(Color.parseColor("#E6F4EA"), Color.TRANSPARENT, dp(16))
-                btn.isEnabled = false
-            }
-            isAdding -> {
-                btn.text = "Adding…"
-                btn.setTextColor(Color.WHITE)
-                btn.background = pillBg(Color.parseColor("#8AB4F8"), Color.TRANSPARENT, dp(16))
-                btn.isEnabled = false
-            }
-            else -> {
-                btn.text = "Add"
-                btn.setTextColor(Color.WHITE)
-                btn.background = pillBg(Color.parseColor("#1A73E8"), Color.TRANSPARENT, dp(16))
-                btn.isEnabled = true
-            }
-        }
-    }
-
-    private fun currentPluginIdsSet(): Set<String> {
-        val arr = inventoryJson?.optJSONArray("plugins") ?: return emptySet()
-        val out = LinkedHashSet<String>()
-        for (i in 0 until arr.length()) {
-            val id = arr.optJSONObject(i)?.optString("id", "")?.trim().orEmpty()
-            if (id.isNotEmpty()) out.add(id)
-        }
-        return out
-    }
-
-    private fun syncAndEnableNewlyAddedPlugin(slug: String, displayName: String, attempt: Int) {
-        val delayMs = when (attempt) {
-            0 -> 700L
-            1 -> 2200L
-            2 -> 3500L
-            else -> return
-        }
-        uiHandler.postDelayed({
-            BridgeClient.requestPluginsInventory(context, force = true) { raw ->
-                uiHandler.post {
-                    val obj = runCatching { JSONObject(raw ?: "") }.getOrNull()
-                    if (obj != null && obj.optBoolean("ok", false)) {
-                        inventoryJson = obj
-                        lastError = ""
-                        notifyUiPlugins(obj)
-                        val arr = obj.optJSONArray("plugins") ?: JSONArray()
-                        var matchedId = ""
-                        var matchedEnabled = true
-                        for (i in 0 until arr.length()) {
-                            val item = arr.optJSONObject(i) ?: continue
-                            val id = item.optString("id", "").trim()
-                            val pName = item.optString("name", "").trim()
-                            val isNew = id.isNotEmpty() && !preAddPluginIds.contains(id)
-                            val isSlugMatch = slug.isNotBlank() && (id.equals(slug, true) || pName.equals(displayName, true))
-                            if (isNew || isSlugMatch) {
-                                matchedId = id
-                                matchedEnabled = item.optBoolean("enabled", true)
-                                break
-                            }
-                        }
-                        if (matchedId.isNotBlank()) {
-                            updateMarketAddButtonState(isAdded = true, isAdding = false)
-                            if (!matchedEnabled) {
-                                BridgeClient.togglePlugin(context, matchedId, true) {
-                                    uiHandler.post {
-                                        refreshInventory(showSpinner = false, force = true)
-                                    }
-                                }
-                            } else if (subPage == SubPage.LIST && primaryTab == PrimaryTab.INSTALLED) {
-                                renderInstalledList()
-                            }
-                            Toast.makeText(context, "Added & enabled ${displayName.ifBlank { matchedId }}", Toast.LENGTH_SHORT).show()
-                            return@post
-                        }
-                    }
-                    if (attempt < 2) {
-                        syncAndEnableNewlyAddedPlugin(slug, displayName, attempt + 1)
-                    } else {
-                        if (!marketDetailObj?.optBoolean("isAdded", false)!!) {
-                            updateMarketAddButtonState(isAdded = false, isAdding = false)
-                        }
-                        refreshInventory(showSpinner = false, force = true)
-                    }
-                }
-            }
-        }, delayMs)
-    }
-
-    private fun findLocalPlugin(slug: String, name: String): JSONObject? {
-        val arr = inventoryJson?.optJSONArray("plugins") ?: return null
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            val id = item.optString("id", "")
-            val pName = item.optString("name", "")
-            if ((slug.isNotBlank() && id.equals(slug, true)) || (name.isNotBlank() && pName.equals(name, true))) {
-                return item
-            }
-        }
-        return null
-    }
-
-    private fun isLocallyInstalled(slug: String, name: String): Boolean {
-        return findLocalPlugin(slug, name) != null
+    fun exitMarketplaceToLocal() {
+        webMarketDetailActive = false
+        setPrimaryTab(PrimaryTab.INSTALLED)
     }
 
     private fun wrapHtmlForDetailWebView(innerHtml: String): String {
@@ -696,9 +499,7 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
 
     private fun setPrimaryTab(tab: PrimaryTab) {
         if (primaryTab == tab) return
-        if (marketDetailActive && tab == PrimaryTab.INSTALLED) {
-            closeMarketPluginDetail(notifyWeb = true)
-        }
+        webMarketDetailActive = false
         primaryTab = tab
         updatePrimaryTabStyles()
         if (tab == PrimaryTab.MARKETPLACE) {
@@ -716,7 +517,11 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
 
     private fun updatePrimaryTabStyles() {
         val isInst = primaryTab == PrimaryTab.INSTALLED
-        marketBtn.text = if (isInst) "Market" else "← Plugins"
+        marketBtn.text = when {
+            isInst -> "Market"
+            webMarketDetailActive -> "← Market"
+            else -> "← Plugins"
+        }
         refreshBtn.visibility = if (isInst) View.VISIBLE else View.GONE
         pinnedSearchRow.visibility = if (isInst && subPage == SubPage.LIST) View.VISIBLE else View.GONE
     }
@@ -1212,7 +1017,7 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
 
     // ---- Phase 3: Rich Plugin Overview Detail Page (Figures 1–4) ----
 
-    private fun renderPluginOverview(p: JSONObject, isMarketPreview: Boolean = false) {
+    private fun renderPluginOverview(p: JSONObject) {
         detailContainer.removeAllViews()
         val pluginId = p.optString("id", "")
         val displayName = p.optString("name", pluginId)
@@ -1229,43 +1034,38 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
             bottomMargin = dp(12)
         })
 
-        // Back: close market preview → closeMarketPluginDetail; local → showSubPage(LIST)
+        // Back: local plugin detail → sub page list
         navRow.addView(TextView(context).apply {
             text = "← Back"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(Color.parseColor("#1A73E8"))
             setPadding(dp(2), dp(6), dp(12), dp(6))
-            onTapOnly {
-                if (isMarketPreview) closeMarketPluginDetail(notifyWeb = true)
-                else showSubPage(SubPage.LIST)
-            }
+            onTapOnly { showSubPage(SubPage.LIST) }
         })
         navRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
 
-        if (!isMarketPreview) {
-            if (manifestPath.isNotBlank()) {
-                navRow.addView(TextView(context).apply {
-                    text = "Edit JSON"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                    setTextColor(Color.parseColor("#5F6368"))
-                    setPadding(dp(10), dp(5), dp(10), dp(5))
-                    background = pillBg(Color.parseColor("#F1F3F4"), Color.TRANSPARENT, dp(14))
-                    onTapOnly {
-                        openFileEditor("plugin.json", manifestPath, "plugin", pluginId, readOnly = false, deletable = false, returnToDetail = true)
-                    }
-                }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
-            }
-            if (!isBuiltin && pluginId.isNotBlank()) {
-                navRow.addView(TextView(context).apply {
-                    text = "Delete"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                    setTextColor(Color.parseColor("#C5221F"))
-                    setPadding(dp(10), dp(5), dp(10), dp(5))
-                    background = pillBg(Color.parseColor("#FCE8E6"), Color.TRANSPARENT, dp(14))
-                    onTapOnly { confirmDelete("plugin", pluginId, "", displayName) }
-                })
-            }
+        if (manifestPath.isNotBlank()) {
+            navRow.addView(TextView(context).apply {
+                text = "Edit JSON"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(Color.parseColor("#5F6368"))
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                background = pillBg(Color.parseColor("#F1F3F4"), Color.TRANSPARENT, dp(14))
+                onTapOnly {
+                    openFileEditor("plugin.json", manifestPath, "plugin", pluginId, readOnly = false, deletable = false, returnToDetail = true)
+                }
+            }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+        }
+        if (!isBuiltin && pluginId.isNotBlank()) {
+            navRow.addView(TextView(context).apply {
+                text = "Delete"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(Color.parseColor("#C5221F"))
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                background = pillBg(Color.parseColor("#FCE8E6"), Color.TRANSPARENT, dp(14))
+                onTapOnly { confirmDelete("plugin", pluginId, "", displayName) }
+            })
         }
 
         // Plugin Hero Header (Icon + Name + Enabled badge / Switch)
@@ -1293,35 +1093,14 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
             marginEnd = dp(8)
         })
 
-        if (isMarketPreview) {
-            val slug = p.optString("slug", pluginId)
-            val isAdded = p.optBoolean("isAdded", false) || isLocallyInstalled(slug, displayName)
-            val isAdding = p.optBoolean("isAdding", false) || marketAddInProgress
-            val addBtn = TextView(context).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding(dp(18), dp(8), dp(18), dp(8))
-                onTapOnly {
-                    if (marketAddInProgress) return@onTapOnly
-                    preAddPluginIds = currentPluginIdsSet()
-                    marketAddInProgress = true
-                    updateMarketAddButtonState(isAdded = false, isAdding = true)
-                    onMarketDetailAddClicked?.invoke()
-                }
-            }
-            marketAddBtn = addBtn
-            updateMarketAddButtonState(isAdded = isAdded, isAdding = isAdding)
-            heroRow.addView(addBtn)
-        } else {
-            val statusPill = TextView(context).apply {
-                text = if (p.optBoolean("enabled", true)) "✓ Added" else "Disabled"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(if (p.optBoolean("enabled", true)) Color.parseColor("#5F6368") else Color.parseColor("#9AA0A6"))
-                setPadding(dp(10), dp(4), dp(10), dp(4))
-                background = pillBg(Color.parseColor("#F1F3F4"), Color.TRANSPARENT, dp(14))
-            }
-            heroRow.addView(statusPill)
+        val statusPill = TextView(context).apply {
+            text = if (p.optBoolean("enabled", true)) "✓ Added" else "Disabled"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(if (p.optBoolean("enabled", true)) Color.parseColor("#5F6368") else Color.parseColor("#9AA0A6"))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = pillBg(Color.parseColor("#F1F3F4"), Color.TRANSPARENT, dp(14))
         }
+        heroRow.addView(statusPill)
 
         // Description
         val desc = p.optString("description", "").trim()
@@ -1568,8 +1347,7 @@ class NativePluginsView(context: Context) : FrameLayout(context) {
         // ---- README Overview Section (below Skills/Rules/UI/MCP/Context) ----
         val readmeRel = p.optString("readmeRelPath", "").trim()
         val readmeHtml = p.optString("readmeHtml", "").trim()
-        val isLoadingMarket = isMarketPreview && p.optBoolean("loading", false)
-        if (readmeRel.isNotBlank() || readmeHtml.isNotBlank() || isLoadingMarket) {
+        if (readmeRel.isNotBlank() || readmeHtml.isNotBlank()) {
             detailContainer.addView(makeHairlineDivider(marginTopDp = 16, marginBottomDp = 12))
             detailContainer.addView(TextView(context).apply {
                 text = "README"

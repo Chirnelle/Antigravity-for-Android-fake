@@ -13,7 +13,11 @@
  * Env vars:
  *   PORT                 HTTP listen port (Cloud Run sets this automatically; default 8080)
  *   RELAY_TOKEN          Required shared secret matching PC's bridge-token.txt or relay-token.txt
+ *   BOOTSTRAP_KEY        Secret for X-Bootstrap-Auth HMAC (defaults to RELAY_TOKEN)
  *   RELAY_REQUIRE_TOKEN  If "1", also enforce X-Bridge-Token on phone HTTP requests (except /pair/exchange & /_relay/status)
+ *   RELAY_ENDPOINT_CACHE Local JSON cache path (default /tmp/ag-relay-endpoint.json)
+ *   FIRESTORE_ENABLED    Set to "0" to disable Firestore REST persistence
+ *   FIRESTORE_PROJECT_ID Optional GCP project ID (else env / GCP metadata server)
  *   MAX_REQ_BODY_BYTES   Max incoming HTTP request body size (default 16 MiB)
  *   REQ_TIMEOUT_MS       Initial response header timeout in ms (default 30000)
  */
@@ -24,10 +28,12 @@ import fs from "node:fs";
 
 const PORT = parseInt(process.env.PORT || "8080", 10) || 8080;
 const RELAY_TOKEN = (process.env.RELAY_TOKEN || "").trim();
+const BOOTSTRAP_KEY = (process.env.BOOTSTRAP_KEY || RELAY_TOKEN || "").trim();
 const RELAY_REQUIRE_TOKEN = (process.env.RELAY_REQUIRE_TOKEN || "0").trim() === "1";
+const FIRESTORE_ENABLED = (process.env.FIRESTORE_ENABLED || "1").trim() !== "0";
 const MAX_REQ_BODY_BYTES = parseInt(process.env.MAX_REQ_BODY_BYTES || String(16 * 1024 * 1024), 10);
 const REQ_TIMEOUT_MS = parseInt(process.env.REQ_TIMEOUT_MS || "30000", 10);
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const HOP_BY_HOP = new Set([
@@ -251,13 +257,85 @@ function loadEndpointState() {
 }
 
 let endpointState = loadEndpointState();
+let _fsProjectIdCache = "";
+let _fsTokenCache = { token: "", expires: 0 };
 
-function saveEndpointState(next) {
-  endpointState = next;
+function verifyBootstrapAuth(req) {
+  const provided = req.headers["x-relay-token"] || req.headers["x-bridge-token"] || "";
+  if (RELAY_TOKEN && timingSafeEqualStr(provided, RELAY_TOKEN)) return true;
+  if (!BOOTSTRAP_KEY) return false;
+  const auth = req.headers["x-bootstrap-auth"];
+  if (typeof auth !== "string") return false;
+  const [tsStr, hex] = auth.split(".");
+  if (!tsStr || !hex) return false;
+  const ts = Number(tsStr);
+  const now = Math.floor(Date.now() / 1000);
+  if (Math.abs(now - ts) > 300) return false;
+  const expected = crypto.createHmac("sha256", BOOTSTRAP_KEY).update("ag-bootstrap-auth:" + tsStr).digest("hex");
+  return timingSafeEqualStr(hex.toLowerCase(), expected);
+}
+
+async function getFsProjectId() {
+  if (_fsProjectIdCache) return _fsProjectIdCache;
+  const envId = process.env.FIRESTORE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT;
+  if (envId) return (_fsProjectIdCache = envId);
   try {
-    fs.writeFileSync(ENDPOINT_CACHE_FILE, JSON.stringify(next), "utf8");
+    const res = await fetch("http://metadata.google.internal/computeMetadata/v1/project/project-id", { headers: { "Metadata-Flavor": "Google" }, signal: AbortSignal.timeout(1500) });
+    if (res.ok) _fsProjectIdCache = await res.text();
+  } catch {}
+  return _fsProjectIdCache;
+}
+
+async function getFsToken() {
+  if (_fsTokenCache.token && Date.now() < _fsTokenCache.expires - 60000) return _fsTokenCache.token;
+  try {
+    const res = await fetch("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token", { headers: { "Metadata-Flavor": "Google" }, signal: AbortSignal.timeout(1500) });
+    if (!res.ok) return null;
+    const data = await res.json();
+    _fsTokenCache = { token: data.access_token, expires: Date.now() + (data.expires_in * 1000) };
+    return _fsTokenCache.token;
+  } catch { return null; }
+}
+
+let hydrated = false;
+async function hydrateStateOnce() {
+  if (hydrated || process.env.FIRESTORE_ENABLED === "0") return;
+  hydrated = true;
+  try {
+    const pid = await getFsProjectId();
+    if (!pid) return;
+    const token = await getFsToken();
+    if (!token) return;
+    const res = await fetch(`https://firestore.googleapis.com/v1/projects/${pid}/databases/(default)/documents/ag_relay/state`, { headers: { "Authorization": `Bearer ${token}` }, signal: AbortSignal.timeout(2500) });
+    if (!res.ok) return;
+    const data = await res.json();
+    const stateJson = data.fields?.state_json?.stringValue;
+    if (stateJson) {
+      const parsed = JSON.parse(stateJson);
+      if (parsed.updated_at > (endpointState.updated_at || 0)) {
+        saveEndpointState(parsed);
+      }
+    }
   } catch {}
 }
+
+async function persistState(next) {
+  endpointState = { ...next };
+  try { fs.writeFileSync(ENDPOINT_CACHE_FILE, JSON.stringify(endpointState), "utf8"); } catch {}
+  if (process.env.FIRESTORE_ENABLED === "0") return;
+  try {
+    const pid = await getFsProjectId();
+    const token = await getFsToken();
+    if (!pid || !token) return;
+    await fetch(`https://firestore.googleapis.com/v1/projects/${pid}/databases/(default)/documents/ag_relay/state`, {
+      method: "PATCH",
+      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ fields: { state_json: { stringValue: JSON.stringify(endpointState) }, updated_at: { integerValue: String(endpointState.updated_at || Math.floor(Date.now() / 1000)) } } }),
+      signal: AbortSignal.timeout(2500)
+    });
+  } catch {}
+}
+
 
 function readJsonBody(req, maxBytes = 16384) {
   return new Promise((resolve, reject) => {
@@ -359,7 +437,7 @@ function handlePcMessage(raw) {
   }
 }
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const urlPath = req.url || "/";
 
   if (urlPath === "/_relay/status" || urlPath === "/_relay/health") {
@@ -381,6 +459,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (urlPath === "/_relay/endpoint" || urlPath.startsWith("/_relay/endpoint?")) {
+    await hydrateStateOnce();
     if (!RELAY_TOKEN) {
       res.writeHead(503, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: false, error: "relay_token_not_configured" }));
@@ -401,12 +480,13 @@ const server = http.createServer((req, res) => {
         fallback_active: Boolean(endpointState.fallback_active && activePcSocket && !activePcSocket.closed),
         pc_connected: Boolean(activePcSocket && !activePcSocket.closed),
         pc_host: endpointState.pc_host || pcHost || "",
+        reconnect_requested_at: endpointState.reconnect_requested_at || 0,
         updated_at: endpointState.updated_at || 0,
       }));
       return;
     }
     if (req.method === "POST") {
-      readJsonBody(req, 16384).then((body) => {
+      readJsonBody(req, 16384).then(async (body) => {
         const cfRaw = typeof body.cf_url === "string" ? body.cf_url.trim().replace(/\/+$/, "") : "";
         if (cfRaw && !cfRaw.startsWith("https://")) {
           res.writeHead(400, { "Content-Type": "application/json" });
@@ -415,7 +495,8 @@ const server = http.createServer((req, res) => {
         }
         const updatedAt = Number(body.updated_at) || Math.floor(Date.now() / 1000);
         if (updatedAt >= (endpointState.updated_at || 0)) {
-          saveEndpointState({
+          await persistState({
+            ...endpointState,
             cf_url: cfRaw,
             cf_healthy: Boolean(body.cf_healthy && cfRaw),
             fallback_active: Boolean(body.fallback_active),
@@ -434,6 +515,57 @@ const server = http.createServer((req, res) => {
     res.writeHead(405, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: false, error: "method_not_allowed" }));
     return;
+  }
+
+  if (urlPath === "/_relay/bootstrap" || urlPath === "/_relay/reconnect" || urlPath === "/_relay/reconnect-state") {
+    await hydrateStateOnce();
+    if (!verifyBootstrapAuth(req)) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+      return;
+    }
+    if (urlPath === "/_relay/bootstrap") {
+      if (req.method === "GET") {
+        if (!endpointState.bootstrap_envelope) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "bootstrap_not_ready" }));
+        } else {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, envelope: endpointState.bootstrap_envelope, cf_url: endpointState.cf_url || "", cf_healthy: Boolean(endpointState.cf_healthy && endpointState.cf_url), updated_at: endpointState.updated_at || 0 }));
+        }
+      } else if (req.method === "POST") {
+        try {
+          const body = await readJsonBody(req, 32768);
+          if (typeof body.iv === "string" && body.iv && typeof body.ct === "string" && body.ct) {
+            const updatedAt = Number(body.updated_at) || Math.floor(Date.now() / 1000);
+            await persistState({ ...endpointState, bootstrap_envelope: { v: Number(body.v) || 1, iv: body.iv, ct: body.ct, updated_at: updatedAt }, updated_at: updatedAt });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, updated_at: updatedAt }));
+          } else {
+            throw new Error("invalid_body");
+          }
+        } catch (e) { res.writeHead(400, { "Content-Type": "application/json" }); res.end(JSON.stringify({ ok: false, error: String(e.message) })); }
+      } else { res.writeHead(405); res.end(); }
+      return;
+    }
+    if (urlPath === "/_relay/reconnect" && req.method === "POST") {
+      const nonce = crypto.randomBytes(12).toString("hex");
+      const ts = Math.floor(Date.now() / 1000);
+      await persistState({ ...endpointState, reconnect_nonce: nonce, reconnect_requested_at: ts });
+      let wsNotified = false;
+      if (activePcSocket && !activePcSocket.closed) {
+        activePcSocket.sendText(JSON.stringify({ t: "reconnect", nonce, ts }));
+        wsNotified = true;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, queued: true, ws_notified: wsNotified, reconnect_nonce: nonce, reconnect_requested_at: ts }));
+      return;
+    }
+    if (urlPath === "/_relay/reconnect-state" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, reconnect_nonce: endpointState.reconnect_nonce || "", reconnect_requested_at: endpointState.reconnect_requested_at || 0, pc_connected: Boolean(activePcSocket && !activePcSocket.closed) }));
+      return;
+    }
   }
 
   if (!RELAY_TOKEN) {

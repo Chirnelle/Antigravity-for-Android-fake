@@ -109,6 +109,8 @@ _pair_rate_lock = threading.Lock()
 _pair_rate_events: list[tuple[float, str]] = []
 _ag_proc_lock = threading.Lock()
 _ag_proc_cache: dict = {"at": 0.0, "value": None}
+_ACTIVE_SERVER = None
+_RESTART_SELF = False
 
 
 class ApiError(Exception):
@@ -1726,6 +1728,7 @@ _BUILTIN_COMMANDS = [
     ("plan", "Plan carefully before executing a task.", "list"),
     ("grill-me", "Interview me to align on a plan.", "help"),
     ("teamwork", "Invoke a team of agents to autonomously tackle large projects.", "team"),
+    ("pc_bridge", "Reconnect PC Bridge automatically on your computer.", "refresh"),
 ]
 _BROWSE_MENTIONS = [
     ("rules", "Rules", "Browse and attach workspace rules.", "rules"),
@@ -2836,6 +2839,64 @@ def _stop_subagent(cid: str) -> tuple[bool, bool]:
     return True, stopped
 
 
+RECONNECT_FLAG_FILE = SCRIPT_DIR / "bridge-reconnect.request"
+AUTOSTART_PID_FILE = SCRIPT_DIR / "bridge-autostart.pid"
+
+
+def _pid_is_autostart(pid: int) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        if os.name == "nt":
+            return _pid_alive(pid)
+        cmdline_path = Path(f"/proc/{pid}/cmdline")
+        if cmdline_path.is_file():
+            raw = cmdline_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+            return "bridge_autostart" in raw
+        return _pid_alive(pid)
+    except Exception:
+        return False
+
+
+def _signal_autostart_reconnect() -> tuple[bool, bool]:
+    try:
+        RECONNECT_FLAG_FILE.write_text(str(int(time.time())), encoding="utf-8")
+    except Exception:
+        pass
+    pid = 0
+    try:
+        if AUTOSTART_PID_FILE.is_file():
+            pid = int(AUTOSTART_PID_FILE.read_text(encoding="utf-8", errors="ignore").strip() or "0")
+    except Exception:
+        pid = 0
+    if pid > 0 and _pid_is_autostart(pid):
+        try:
+            if hasattr(signal, "SIGUSR1"):
+                os.kill(pid, signal.SIGUSR1)
+                return True, True
+            return True, False
+        except Exception:
+            return True, False
+    return False, False
+
+
+def _schedule_self_restart(supervised: bool) -> None:
+    global _RESTART_SELF
+    if not supervised:
+        _RESTART_SELF = True
+
+    def _worker() -> None:
+        time.sleep(0.35)
+        srv = _ACTIVE_SERVER
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, name="bridge-reconnect", daemon=True).start()
+
+
 class BridgeHandler(BaseHTTPRequestHandler):
     server_version = f"AntigravityBridge/{VERSION}"
     protocol_version = "HTTP/1.1"
@@ -3090,6 +3151,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return
 
+            if path == "/bridge/reconnect" and method == "POST":
+                try:
+                    raw_len = int(self.headers.get("Content-Length", "0").strip() or "0")
+                    if 0 < raw_len <= 65536:
+                        self.rfile.read(raw_len)
+                except Exception:
+                    pass
+                supervised, signalled = _signal_autostart_reconnect()
+                audit("bridge_reconnect_requested", peer=peer, supervised=supervised, signalled=signalled)
+                self._send_json(200, {
+                    "ok": True,
+                    "reconnecting": True,
+                    "supervised": supervised,
+                    "signalled": signalled,
+                })
+                _schedule_self_restart(supervised)
+                return
+
             if path == "/file/stat" and method == "GET":
                 conversation_id = _first(query, "conversationId", "conversation_id").strip()
                 target = _resolve_safe_file(_first(query, "path"), _first(query, "cwd"), conversation_id)
@@ -3297,6 +3376,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise ApiError(400, "invalid_limit")
                 self._send_json(200, get_recent_conversation(conversation_id, limit))
+                return
+
+            if path == "/conversation/overview" and method == "GET":
+                cid = _first(query, "conversation_id", "conversationId", "cid").strip()
+                import overview_store
+                self._send_json(200, overview_store.load_conversation_overview(cid, _load_subagents))
                 return
 
             if path == "/status" and method == "GET":
@@ -3805,7 +3890,7 @@ def _run_pair_cli(args, token: str) -> int:
 
 def main() -> int:
     global DATA_DIR, MODELS_FILE, TOKEN, ALLOW_NO_TOKEN, TERMINAL_ENABLED
-    global AUDIT_LOG, NOTIFY_COOLDOWN_SECONDS, MANAGER
+    global AUDIT_LOG, NOTIFY_COOLDOWN_SECONDS, MANAGER, _ACTIVE_SERVER, _RESTART_SELF
 
     parser = argparse.ArgumentParser(description="Antigravity Remote PC bridge server")
     parser.add_argument("--host", default="127.0.0.1")
@@ -3863,6 +3948,7 @@ def main() -> int:
               file=sys.stderr)
 
     server = QuietThreadingHTTPServer((args.host, args.port), BridgeHandler)
+    _ACTIVE_SERVER = server
     if not loopback:
         _start_lan_discovery_responder(args.port, lan_auto_pair=bool(args.lan_auto_pair))
     print(
@@ -3880,7 +3966,18 @@ def main() -> int:
             MANAGER.close_all()
         except Exception:
             pass
-        server.server_close()
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        _ACTIVE_SERVER = None
+    if _RESTART_SELF:
+        _RESTART_SELF = False
+        try:
+            os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+        except Exception as exc:
+            print(f"ERROR: bridge self-restart failed: {exc}", file=sys.stderr)
+            return 1
     return 0
 
 

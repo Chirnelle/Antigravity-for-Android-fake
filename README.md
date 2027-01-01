@@ -54,7 +54,7 @@
   - **普通流量全走 Cloudflare**：正常情况下所有数据走免费不限时的 Cloudflare Tunnel（`cloudflared`），支持 Quick Tunnel 与 Named Tunnel。
   - **FCM + Cloud Run 双通道投递**：每次登录或隧道就绪时，同时通过 FCM 推送和一次 ~50ms 的 Cloud Run `POST /_relay/endpoint` 上报最新网址（平时不建长连接，Cloud Run 缩容到 0，几乎零额度消耗）。
   - **无缝兜底 + 自动回切**：若 Cloudflare 未连上或中途断开，PC 自动临时拉起 `pc/relay_client.py` 连到 Cloud Run 兜底透传，后台按指数退避（15s → 300s）重试 Cloudflare；一旦 Cloudflare 恢复即双通道下发新地址，等待 15s 平滑切换后自动关闭 Cloud Run WebSocket。
-  - **双平台开机自启**：`--install-startup` 在 Windows 写入无窗口 `.vbs` 启动项，在 Linux 优先注册 `systemd --user` 服务（回退 XDG `.desktop`）。
+  - **随 Antigravity 自动启动与实时维护**：随插件安装的 MCP 服务在 Antigravity 打开时自动拉起 `pc/bridge_autostart.py`，并持续巡检、自动重启异常退出的子进程；关闭 Antigravity（或 MCP 被强杀）时经 owner PID 看门狗自动停止，不再注册 systemd/开机自启。
 - **一键自助 Firebase 配置**（`pc/setup_firebase.py` / `pc/setup_firebase.cmd` / `pc/setup_firebase.sh`）
   - 为每位使用者在自己的 Google 账号下创建专属 Firebase 项目与 Android 应用，生成脱敏客户端配置和最小权限 FCM 发送服务账号。
   - 使用隔离的本地 `gcloud` 配置目录；缺少 `gcloud` 时 Windows 可选择下载官方便携版到本地应用数据目录，凭据不进入仓库。
@@ -136,7 +136,7 @@
 
 #### 启动与状态机（`pc/bridge_autostart.py`）
 
-1. 每 2.5 秒检查 Antigravity 进程与本机 `language_server` 登录状态（`GetUserStatus`）。**未登录时直接停掉全部隧道，绝不反复重试**。
+1. 每 1.5 秒检查 Antigravity 进程与本机 `language_server` 登录状态（`GetUserStatus`），并由插件 MCP 实时看护 `bridge_autostart.py` 与 owner PID。**未登录时直接停掉全部隧道，绝不反复重试**。
 2. 生成或读取随机桥接 Token（`pc/bridge-token.txt`，不提交仓库）。
 3. **主备端口自动选择**：优先检测 `19876`，被占用则自动切到备用端口 `19877`（继续冲突则顺延探测空闲端口），并将实际端口写入 `pc/bridge-port.txt`，启动 `bridge_server.py --host 0.0.0.0 --port <port> --token <token> --lan-auto-pair`。
 4. **主链路（Cloudflare）**：自动启动 `cloudflared`（支持 Quick Tunnel `https://*.trycloudflare.com` 与 Named Tunnel）；每 30 秒探活一次。
@@ -146,8 +146,8 @@
 辅助命令（Linux 用 `python3`，Windows 用 `python`）：
 
 ```bash
-python3 pc/bridge_autostart.py                  # 前台启动双保险守护循环
-python3 pc/bridge_autostart.py --install-startup # 注册开机自启（Linux systemd --user / Windows Startup）
+python3 pc/bridge_autostart.py                  # 前台启动双保险守护循环（打开 Antigravity 时已由插件 MCP 自动拉起）
+python3 pc/bridge_autostart.py --install-startup # 清理旧版开机自启（现由插件 MCP 随 Antigravity 自启并实时看护）
 python3 pc/bridge_autostart.py --status          # 查看登录门控、当前端口、隧道模式和 URL
 python3 pc/bridge_autostart.py --no-tunnel       # 只开局域网 Bridge，不开公网隧道
 python3 pc/open_pair_window.py                   # 打开 120 秒局域网自动配对窗口（首次配对必跑）
@@ -316,8 +316,8 @@ adb shell am start -W -n com.antigravity.remoteapp/.MainActivity
 - **启动 PC Bridge 守护并首次配对**：
   ```bash
   # Linux（Windows 请将 python3 替换为 python）
-  python3 pc/bridge_autostart.py --install-startup   # 注册开机自启（可选）
-  python3 pc/bridge_autostart.py                     # 启动守护（自动选用 19876 或备选 19877）
+  python3 pc/bridge_autostart.py --install-startup   # 可选：清理旧版开机自启（现由打开 Antigravity 自动拉起）
+  python3 pc/bridge_autostart.py                     # 手动前台启动（通常无需运行，打开 Antigravity 即自启）
   python3 pc/open_pair_window.py                     # 新开终端运行：打开 120 秒局域网配对窗口
   ```
   在 120 秒内打开手机 App（同一 Wi-Fi），手机会自动发现 `http://<PC-LAN-IP>:19876` 并通过一次性配对码完成加密 Token 交换。

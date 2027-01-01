@@ -52,6 +52,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -183,6 +184,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var navBar: ShellNavBarView
     private var navBarShown: Boolean = true
     private lateinit var subpageHost: FrameLayout
+    private var lastSubpageTopInset = 0
     private lateinit var overlayContainer: FrameLayout
 
     private val subpageStack = ArrayDeque<ShellSubPageView>()
@@ -291,8 +293,14 @@ class MainActivity : AppCompatActivity() {
         val bridgeOffline = !BridgeAutoDiscovery.isBridgeConnected
         when {
             onboarding && !conversationsSyncedSinceArm -> {
-                conversationsView.setConnectionBanner(null)
-                maybeHandleOnboarding()
+                conversationsView.setConnectionBanner(
+                    "Complete account onboarding, tap to continue",
+                    "onboarding"
+                ) { openOnboardingOverlay() }
+                if (!onboardingPromptedForSession) {
+                    onboardingPromptedForSession = true
+                    openOnboardingOverlay()
+                }
             }
             netIssue && SystemClock.uptimeMillis() < conversationsRetryingUntil ->
                 conversationsView.setConnectionBanner("Retrying…")
@@ -301,86 +309,71 @@ class MainActivity : AppCompatActivity() {
             bridgeOffline ->
                 conversationsView.setConnectionBanner("PC Bridge disconnected, tap to reconnect", "reconnect") {
                     conversationsView.setConnectionBanner("Reconnecting PC Bridge…")
-                    BridgeAutoDiscovery.discoverAndPairIfNeeded(applicationContext, force = true) {
-                        updateConversationsConnectionBanner()
+                    val token = AppPrefs.bridgeToken(this).trim()
+                    if (token.isEmpty()) {
+                        BridgeAutoDiscovery.discoverAndPairIfNeeded(applicationContext, force = true) {
+                            updateConversationsConnectionBanner()
+                        }
+                    } else {
+                        BridgeAutoDiscovery.triggerPcReconnect(applicationContext) { result ->
+                            updateConversationsConnectionBanner()
+                            if (!result.connected && result.pcNotified) {
+                                Toast.makeText(this, "Reconnect signal sent; still waiting for computer", Toast.LENGTH_LONG).show()
+                            }
+                        }
                     }
                 }
             else -> conversationsView.setConnectionBanner(null)
         }
     }
 
+    private fun isPcBridgeLocalCommand(text: String): Boolean =
+        text.trim().equals("/pc_bridge", ignoreCase = true)
+
+    private fun handlePcBridgeLocalCommand(sendId: String = "") {
+        if (sendId.isNotEmpty() && ::conversationOverlay.isInitialized) {
+            conversationOverlay.onSendResult(sendId, true)
+        }
+        val token = AppPrefs.bridgeToken(this).trim()
+        if (token.isEmpty()) {
+            Toast.makeText(this, "PC Bridge is not paired yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "Reconnecting PC Bridge…", Toast.LENGTH_SHORT).show()
+        if (::conversationsView.isInitialized && currentMode == ShellMode.CONVERSATIONS) {
+            conversationsView.setConnectionBanner("Reconnecting PC Bridge…")
+        }
+        BridgeAutoDiscovery.triggerPcReconnect(applicationContext) { result ->
+            updateConversationsConnectionBanner()
+            if (result.connected) {
+                Toast.makeText(this, "PC Bridge reconnected", Toast.LENGTH_SHORT).show()
+                if (::nativeAutomationsView.isInitialized && nativeAutomationsView.visibility == View.VISIBLE) {
+                    nativeAutomationsView.refreshFromPcBridge()
+                }
+                if (::nativePluginsView.isInitialized) {
+                    nativePluginsView.refreshInventory(showSpinner = false)
+                }
+            } else if (result.pcNotified) {
+                Toast.makeText(this, "Reconnect signal sent; still waiting for computer", Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(this, "Could not reach PC Bridge; check PC is online", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private var conversationsRetryingUntil = 0L
 
-    private var onboardingAutoClicks = 0
-    private var onboardingDialogShown = false
-    private var onboardingTickRunnable: Runnable? = null
+    private var onboardingPromptedForSession = false
+    private var onboardingOverlay: FrameLayout? = null
+    private var onboardingWebView: WebView? = null
+    private var onboardingSawTargetPage = false
+    private var onboardingCompletionCheckRunnable: Runnable? = null
+    private val onboardingPopupWebViews = mutableListOf<WebView>()
 
-    // Only advances plain intro steps; never touches anything that looks like consent/terms.
-    private val onboardingAutoJs = """(function(){try{
-        var t=(document.body&&document.body.innerText)||'';
-        if(/terms|privacy|agree|accept|consent|permission|条款|同意|隐私/i.test(t)) return 'needs-user';
-        var ok=/^(next|continue|get started|let's go|lets go|start|skip|done|finish)$/i;
-        var bs=[].slice.call(document.querySelectorAll('button,[role=button]'));
-        for(var i=0;i<bs.length;i++){var l=(bs[i].innerText||'').trim();
-          if(ok.test(l)&&!bs[i].disabled){bs[i].click();return 'clicked:'+l;}}
-        return 'none';}catch(e){return 'err';}})()"""
+    private fun isOnboardingUrl(url: String?): Boolean =
+        !url.isNullOrBlank() && url.contains("onboarding", ignoreCase = true)
 
-    /** Auto-advances safe onboarding steps; falls back to a native prompt if user input is needed. */
-    private fun maybeHandleOnboarding() {
-        if (onboardingTickRunnable != null || onboardingDialogShown) return
-        val r = Runnable {
-            onboardingTickRunnable = null
-            if (isFinishing || isDestroyed) return@Runnable
-            if (!isOnboardingPage()) {
-                onboardingAutoClicks = 0
-                onboardingDialogShown = false
-                updateConversationsConnectionBanner()
-                return@Runnable
-            }
-            if (onboardingAutoClicks >= 8) {
-                showOnboardingDialog()
-                return@Runnable
-            }
-            onboardingAutoClicks++
-            val wv = WebViewHolder.get()
-            if (wv == null) {
-                showOnboardingDialog()
-                return@Runnable
-            }
-            wv.evaluateJavascript(onboardingAutoJs) { res ->
-                uiHandler.post {
-                    if (res?.contains("clicked") == true) {
-                        Log.i("AG_CONN", "onboarding auto-advance $res")
-                        maybeHandleOnboarding()
-                    } else {
-                        showOnboardingDialog()
-                    }
-                }
-            }
-        }
-        onboardingTickRunnable = r
-        uiHandler.postDelayed(r, 1500L)
-    }
-
-    private fun showOnboardingDialog() {
-        if (onboardingDialogShown || isFinishing || isDestroyed) return
-        onboardingDialogShown = true
-        val slot = AccountRegistry.activeSlot(this)
-        ShellDialog.showConfirm(
-            context = this,
-            palette = ShellPalette.of(currentDark),
-            title = "Complete Account Onboarding",
-            message = "${slot.email.ifBlank { slot.displayName() }} needs to complete initial Antigravity onboarding before conversations can load.",
-            positiveLabel = "Continue",
-            negativeLabel = "Later",
-            isDestructive = false
-        ) {
-            openOnboardingOverlay()
-        }
-    }
-
-    private fun isOnboardingPage(): Boolean =
-        WebViewHolder.currentUrl().contains("onboarding", ignoreCase = true)
+    private fun isOnboardingPage(): Boolean = isOnboardingUrl(WebViewHolder.currentUrl())
 
     /** Immediate manual retry: reset backoffs, nudge the page streams, and reload the official page. */
     private fun retryConversationsNow() {
@@ -397,53 +390,54 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun openOnboardingOverlay() {
+        if (onboardingOverlay != null) return
         closeOAuthPopup(refreshMain = false)
         val slot = AccountRegistry.activeSlot(this)
         val overlay = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            setBackgroundColor(Color.WHITE)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(0x99000000.toInt())
             setPadding(insetLeft, insetTop, insetRight, maxOf(insetBarsBottom, imeBottom))
         }
-        val child = WebView(this)
-        val isolated = slot.profileName != AccountRegistry.DEFAULT_PROFILE_NAME && AccountRegistry.isMultiProfileSupported()
-        if (isolated) runCatching { androidx.webkit.WebViewCompat.setProfile(child, slot.profileName) }
-        child.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
-            topMargin = dp(48)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ).apply { setMargins(dp(12), dp(12), dp(12), dp(12)) }
         }
+        val child = WebView(this)
+        val isolated = slot.profileName != AccountRegistry.DEFAULT_PROFILE_NAME &&
+            AccountRegistry.isMultiProfileSupported()
+        if (isolated) runCatching { androidx.webkit.WebViewCompat.setProfile(child, slot.profileName) }
+        val cm = (if (isolated) {
+            runCatching {
+                androidx.webkit.ProfileStore.getInstance().getProfile(slot.profileName)?.cookieManager
+            }.getOrNull()
+        } else null) ?: CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(child, true)
+        child.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        )
         child.setBackgroundColor(Color.WHITE)
         child.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
+            setSupportMultipleWindows(true)
             userAgentString = AccountRegistry.resolveChromeMobileUserAgent(this@MainActivity)
         }
-        val cm = (if (isolated) {
-            runCatching { androidx.webkit.ProfileStore.getInstance().getProfile(slot.profileName)?.cookieManager }.getOrNull()
-        } else null) ?: CookieManager.getInstance()
-        cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(child, true)
-        child.webViewClient = object : WebViewClient() {
-            override fun onPageFinished(view: WebView?, u: String?) {
-                super.onPageFinished(view, u)
-                runCatching { cm.flush() }
-            }
-        }
-        child.webChromeClient = WebChromeClient()
-        fun finish() {
-            closeOAuthPopup(refreshMain = false)
-            onboardingAutoClicks = 0
-            onboardingDialogShown = false
-            WebViewHolder.loadUrl(KeepAliveService.START_URL)
-            conversationsStalled = false
-            armConversationsSyncWatchdog()
-            updateConversationsConnectionBanner()
-        }
+
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.WHITE)
-            setPadding(dp(16), dp(4), dp(12), dp(4))
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48), Gravity.TOP)
+            setPadding(dp(12), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
         }
         topBar.addView(TextView(this).apply {
             text = "完成初次引导·${slot.email.ifBlank { slot.displayName() }}"
@@ -455,20 +449,137 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         topBar.addView(TextView(this).apply {
+            text = "⟳"
+            setTextColor(0xFF444746.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener { runCatching { child.reload() } }
+        })
+        topBar.addView(TextView(this).apply {
             text = "✕"
             setTextColor(0xFF444746.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
-            setOnClickListener { finish() }
+            setOnClickListener { closeOnboardingOverlay(completed = false, refreshMain = true) }
         })
-        child.loadUrl("https://antigravity.google.com/remote?path=%2Fonboarding")
-        overlay.addView(child)
-        overlay.addView(topBar)
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3))
+        }
+
+        fun checkOnboardingUrl(u: String?) {
+            if (u.isNullOrBlank()) return
+            if (isOnboardingUrl(u)) {
+                onboardingSawTargetPage = true
+            } else if (onboardingSawTargetPage && isAntigravityHost(u) && !isOnboardingUrl(u)) {
+                closeOnboardingOverlay(completed = true, refreshMain = true)
+            }
+        }
+
+        child.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, u: String?) {
+                super.onPageFinished(view, u)
+                runCatching { cm.flush() }
+                checkOnboardingUrl(u)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, u: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, u, isReload)
+                checkOnboardingUrl(u)
+            }
+        }
+        child.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                progressBar.progress = newProgress
+                progressBar.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
+            }
+
+            override fun onCreateWindow(
+                view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?
+            ): Boolean {
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                val popup = WebView(this@MainActivity)
+                popup.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                        val target = req?.url?.toString()
+                        if (!target.isNullOrBlank()) child.loadUrl(target)
+                        onboardingPopupWebViews.remove(popup)
+                        runCatching { popup.destroy() }
+                        return true
+                    }
+                }
+                onboardingPopupWebViews.add(popup)
+                transport.webView = popup
+                resultMsg.sendToTarget()
+                return true
+            }
+        }
+        val startUrl = WebViewHolder.currentUrl().takeIf { isOnboardingUrl(it) }
+            ?: "https://antigravity.google.com/remote?path=%2Fonboarding"
+        child.loadUrl(startUrl)
+
+        val checkRunnable = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed || onboardingOverlay != overlay) {
+                    onboardingCompletionCheckRunnable = null
+                    return
+                }
+                onboardingWebView?.evaluateJavascript("window.location.href") { raw ->
+                    val u = raw?.trim()?.trim('"')
+                    checkOnboardingUrl(u)
+                }
+                onboardingCompletionCheckRunnable?.let { uiHandler.postDelayed(it, 1200L) }
+            }
+        }
+        onboardingCompletionCheckRunnable = checkRunnable
+        card.addView(topBar)
+        card.addView(progressBar)
+        card.addView(child)
+        overlay.addView(card)
         overlayContainer.addView(overlay)
-        oauthOverlay = overlay
-        oauthWebView = child
+        onboardingOverlay = overlay
+        onboardingWebView = child
+        onboardingSawTargetPage = false
         updateSystemBarIcons()
+        uiHandler.postDelayed(checkRunnable, 1200L)
+    }
+
+    private fun closeOnboardingOverlay(completed: Boolean, refreshMain: Boolean) {
+        onboardingCompletionCheckRunnable?.let { uiHandler.removeCallbacks(it) }
+        onboardingCompletionCheckRunnable = null
+        onboardingOverlay?.let { ov ->
+            (ov.parent as? ViewGroup)?.removeView(ov)
+            ov.removeAllViews()
+        }
+        onboardingOverlay = null
+        onboardingWebView?.let { wv ->
+            runCatching { wv.stopLoading() }
+            runCatching { wv.destroy() }
+        }
+        onboardingWebView = null
+        onboardingPopupWebViews.forEach { runCatching { it.destroy() } }
+        onboardingPopupWebViews.clear()
+        onboardingSawTargetPage = false
+        runCatching { CookieManager.getInstance().flush() }
+        runCatching {
+            val slot = AccountRegistry.activeSlot(this)
+            if (slot.profileName != AccountRegistry.DEFAULT_PROFILE_NAME &&
+                AccountRegistry.isMultiProfileSupported()
+            ) {
+                androidx.webkit.ProfileStore.getInstance()
+                    .getProfile(slot.profileName)?.cookieManager?.flush()
+            }
+        }
+        updateSystemBarIcons()
+        if (completed) onboardingPromptedForSession = false
+        if (refreshMain) {
+            WebViewHolder.loadUrl(KeepAliveService.START_URL)
+            conversationsStalled = false
+            armConversationsSyncWatchdog()
+            updateConversationsConnectionBanner()
+        }
     }
 
     /** Starts (or restarts) the "list never synced" watchdog; a sync clears the stalled state. */
@@ -504,6 +615,7 @@ class MainActivity : AppCompatActivity() {
     private fun onConversationsSynced() {
         conversationsSyncedSinceArm = true
         conversationsStalled = false
+        onboardingPromptedForSession = false
         updateConversationsConnectionBanner()
     }
     private var snapshotOverlay: View? = null
@@ -1129,16 +1241,6 @@ class MainActivity : AppCompatActivity() {
         AndroidBridge.webDialogClosedListener = { raw ->
             if (::webDialogController.isInitialized) webDialogController.onWebDialogClosed(raw)
         }
-        AndroidBridge.marketPluginDetailListener = { raw ->
-            if (currentMode == ShellMode.PLUGINS && ::nativePluginsView.isInitialized && nativePluginsView.isMarketplaceActive()) {
-                runCatching { nativePluginsView.showMarketPluginDetail(JSONObject(raw)) }
-            }
-        }
-        AndroidBridge.marketPluginAddResultListener = { raw ->
-            if (::nativePluginsView.isInitialized) {
-                runCatching { nativePluginsView.onMarketAddResult(JSONObject(raw)) }
-            }
-        }
         AndroidBridge.swipeLockListener = { locked ->
             webCardHost.swipeLocked = locked
             if (::tabSwipeHost.isInitialized) tabSwipeHost.swipeLocked = locked
@@ -1165,6 +1267,9 @@ class MainActivity : AppCompatActivity() {
         AndroidBridge.notificationSettingsListener = { openNotificationsSubpage() }
         AndroidBridge.shellActionResultListener = { action, ok ->
             when {
+                action == "pcBridgeReconnect" -> {
+                    handlePcBridgeLocalCommand()
+                }
                 action == "openSettings" && ok -> {
                     cancelSettingsFallbackCheck()
                     // Wait for handleShellState(isSettings) to reveal so the sheet is painted first.
@@ -1178,6 +1283,13 @@ class MainActivity : AppCompatActivity() {
                     pendingSettingsBackRunnable = null
                     if (!ok && currentMode == ShellMode.SETTINGS) {
                         animateCloseWebCard()
+                    }
+                }
+                action == "marketBack" -> {
+                    pendingMarketBackRunnable?.let { uiHandler.removeCallbacks(it) }
+                    pendingMarketBackRunnable = null
+                    if (!ok && currentMode == ShellMode.PLUGINS && ::nativePluginsView.isInitialized && nativePluginsView.isMarketplaceActive()) {
+                        nativePluginsView.exitMarketplaceToLocal()
                     }
                 }
                 action.startsWith("conversationSent:") -> {
@@ -1317,7 +1429,13 @@ class MainActivity : AppCompatActivity() {
         conversationOverlay = ConversationOverlayView(this).apply {
             visibility = View.GONE
             onSwipeLeftSidePanel = {
-                if (::conversationSidePanel.isInitialized && !conversationSidePanel.isOpen()) conversationSidePanel.open(conversationOverlay.currentConversationId())
+                if (::conversationSidePanel.isInitialized && !conversationSidePanel.isOpen()) {
+                    conversationSidePanel.setTopContentInset(insetTop)
+                    if (::chatTopBar.isInitialized) chatTopBar.visibility = View.GONE
+                    if (::cardBackButton.isInitialized) cardBackButton.visibility = View.GONE
+                    conversationSidePanel.open(conversationOverlay.currentConversationId())
+                    conversationSidePanel.bringToFront()
+                }
             }
             maskActionListener = object : ConversationOverlayView.MaskActionListener {
                 override fun onMaskRetry() { this@MainActivity.retryCurrentConversationLoad() }
@@ -1342,6 +1460,10 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 private fun sendConversationMessagePayload(id: String, text: String, tokensJson: String?) {
+                    if (isPcBridgeLocalCommand(text)) {
+                        handlePcBridgeLocalCommand(id)
+                        return
+                    }
                     if (firstCardMode == "newchat") {
                         conversationTransitionUntil = SystemClock.uptimeMillis() + 30000L
                     }
@@ -1405,6 +1527,10 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onEditMessage(id: String, userOrdinal: Int, text: String) {
+                    if (isPcBridgeLocalCommand(text)) {
+                        handlePcBridgeLocalCommand(id)
+                        return
+                    }
                     pendingConversationSendTimeout?.let { uiHandler.removeCallbacks(it) }
                     pendingConversationSendId = id
                     val timeout = Runnable {
@@ -1632,7 +1758,7 @@ class MainActivity : AppCompatActivity() {
                 applyPluginsMarketplaceLayout(isMarketplace, headerHeightPx)
             }
             onRequestBridgeReconnect = {
-                BridgeAutoDiscovery.discoverAndPairIfNeeded(applicationContext)
+                handlePcBridgeLocalCommand()
             }
             onUiPluginsUpdated = { entries ->
                 if (::conversationsView.isInitialized) {
@@ -1642,21 +1768,8 @@ class MainActivity : AppCompatActivity() {
             onOpenUiPlugin = { entry ->
                 openUiPluginPanel(entry)
             }
-            onMarketDetailAddClicked = {
-                if (!WebViewHolder.postToAppFrame(JSONObject().put("cmd", "marketClickAdd"))) {
-                    WebViewHolder.get()?.evaluateJavascript(
-                        "(function(){try{if(window.__agClickMarketAdd)window.__agClickMarketAdd();}catch(e){}})();",
-                        null
-                    )
-                }
-            }
-            onMarketDetailClosed = {
-                if (!WebViewHolder.postToAppFrame(JSONObject().put("cmd", "marketExitDetail"))) {
-                    WebViewHolder.get()?.evaluateJavascript(
-                        "(function(){try{if(window.__agExitMarketDetail)window.__agExitMarketDetail();}catch(e){}})();",
-                        null
-                    )
-                }
+            onMarketBackRequested = {
+                requestMarketplaceBack()
             }
         }
         webContainer.addView(nativePluginsView)
@@ -1677,6 +1790,12 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
             onOpenFile = { path, name -> showFilePreviewNative(path, name, 0, 0, "") }
             onInsertMention = { path -> if (::conversationOverlay.isInitialized) conversationOverlay.appendMentionToComposer(path) }
+            onClose = {
+                if (currentMode == ShellMode.CONVERSATION_CARD && ::chatTopBar.isInitialized) {
+                    chatTopBar.visibility = View.VISIBLE
+                    chatTopBar.bringToFront()
+                }
+            }
         }
         webContainer.addView(conversationSidePanel)
 
@@ -1851,6 +1970,7 @@ class MainActivity : AppCompatActivity() {
         snapshotOverlay = null
         (overlay?.parent as? ViewGroup)?.removeView(overlay)
         closeOAuthPopup(refreshMain = false)
+        closeOnboardingOverlay(completed = false, refreshMain = false)
         AndroidBridge.themeListener = null
         AndroidBridge.pageInteractiveListener = null
         AndroidBridge.conversationsListener = null
@@ -1872,8 +1992,8 @@ class MainActivity : AppCompatActivity() {
         AndroidBridge.locationPopupListener = null
         AndroidBridge.webDialogListener = null
         AndroidBridge.webDialogClosedListener = null
-        AndroidBridge.marketPluginDetailListener = null
-        AndroidBridge.marketPluginAddResultListener = null
+        pendingMarketBackRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingMarketBackRunnable = null
         AndroidBridge.instancesListener = null
         AndroidBridge.composerMenuListener = null
         AndroidBridge.domDumpListener = null
@@ -1994,13 +2114,21 @@ class MainActivity : AppCompatActivity() {
             }
             chatTopBar.setPadding(dp(10), top + dp(4), dp(10), dp(10))
         }
+        if (::conversationSidePanel.isInitialized) {
+            conversationSidePanel.setTopContentInset(top)
+        }
         if (::headlessEngineHost.isInitialized) {
             headlessEngineHost.setPadding(0, top, 0, ime)
         }
+        lastSubpageTopInset = top
         if (::subpageHost.isInitialized) {
-            subpageHost.setPadding(0, top, 0, ime)
+            subpageHost.setPadding(0, 0, 0, ime)
+            for (i in 0 until subpageHost.childCount) {
+                subpageHost.getChildAt(i).setPadding(0, top, 0, 0)
+            }
         }
         oauthOverlay?.setPadding(0, top, 0, ime)
+        onboardingOverlay?.setPadding(insetLeft, top, insetRight, ime)
         snapshotOverlay?.setPadding(0, top, 0, ime)
     }
 
@@ -3297,10 +3425,54 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         } else {
+            pendingMarketBackRunnable?.let { uiHandler.removeCallbacks(it) }
+            pendingMarketBackRunnable = null
             resetWebViewTopMargin()
             mountWebViewIn(headlessEngineHost, false)
             if (::nativePluginsView.isInitialized) {
                 nativePluginsView.bringToFront()
+            }
+        }
+    }
+
+    private var pendingMarketBackRunnable: Runnable? = null
+
+    private fun requestMarketplaceBack() {
+        if (!::nativePluginsView.isInitialized || !nativePluginsView.isMarketplaceActive()) return
+        pendingMarketBackRunnable?.let { uiHandler.removeCallbacks(it) }
+        val fallback = Runnable {
+            pendingMarketBackRunnable = null
+            if (!::nativePluginsView.isInitialized || !nativePluginsView.isMarketplaceActive()) return@Runnable
+            if (nativePluginsView.isWebMarketDetailActive()) {
+                WebViewHolder.get()?.evaluateJavascript(
+                    "(function(){try{if(window.__agExitMarketDetail)window.__agExitMarketDetail();}catch(e){}})();",
+                    null
+                )
+            } else {
+                nativePluginsView.exitMarketplaceToLocal()
+            }
+        }
+        pendingMarketBackRunnable = fallback
+        uiHandler.postDelayed(fallback, 260L)
+        if (!WebViewHolder.postToAppFrame(JSONObject().put("cmd", "marketBack"))) {
+            val wv = WebViewHolder.get()
+            if (wv != null && WebViewHolder.isOfficialPage()) {
+                wv.evaluateJavascript(
+                    "(function(){try{return (typeof window.__agHandleMarketBack==='function')?(window.__agHandleMarketBack()?'detail':'list'):'none';}catch(e){return 'none';}})();"
+                ) { res ->
+                    pendingMarketBackRunnable?.let { uiHandler.removeCallbacks(it) }
+                    pendingMarketBackRunnable = null
+                    val cleaned = res?.trim()?.trim('"').orEmpty()
+                    if (cleaned != "detail") {
+                        if (::nativePluginsView.isInitialized && nativePluginsView.isMarketplaceActive()) {
+                            nativePluginsView.exitMarketplaceToLocal()
+                        }
+                    }
+                }
+            } else {
+                uiHandler.removeCallbacks(fallback)
+                pendingMarketBackRunnable = null
+                nativePluginsView.exitMarketplaceToLocal()
             }
         }
     }
@@ -3604,6 +3776,7 @@ class MainActivity : AppCompatActivity() {
                     lastAllowedConversationUrl = currentUrl.orEmpty()
                 }
                 WebViewHolder.updateKnownUrl(currentUrl)
+                if (isOnboardingUrl(currentUrl)) uiHandler.post { updateConversationsConnectionBanner() }
                 CookieManager.getInstance().flush()
                 Log.i("AG_PERF", "PageFinished")
                 if (!isAntigravityHost(currentUrl)) dismissSnapshot()
@@ -3646,6 +3819,7 @@ class MainActivity : AppCompatActivity() {
                     lastAllowedConversationUrl = current.orEmpty()
                 }
                 WebViewHolder.updateKnownUrl(current)
+                if (isOnboardingUrl(current)) uiHandler.post { updateConversationsConnectionBanner() }
                 if (!isAntigravityHost(current)) dismissSnapshot()
             }
 
@@ -5469,6 +5643,15 @@ class MainActivity : AppCompatActivity() {
             conversationSidePanel.goBack()
             return
         }
+        if (onboardingOverlay != null) {
+            val wv = onboardingWebView
+            if (wv != null && wv.canGoBack()) {
+                wv.goBack()
+            } else {
+                closeOnboardingOverlay(completed = false, refreshMain = true)
+            }
+            return
+        }
         if (oauthOverlay != null) {
             closeOAuthPopup(refreshMain = false)
             return
@@ -5731,7 +5914,12 @@ class MainActivity : AppCompatActivity() {
             webContainer.removeView(webTransitionVeil)
             webContainer.addView(webTransitionVeil, veilIndex.coerceAtMost(webContainer.childCount))
         }
-        if (::chatTopBar.isInitialized && chatTopBar.visibility == View.VISIBLE) chatTopBar.bringToFront()
+        if (::conversationSidePanel.isInitialized && conversationSidePanel.visibility == View.VISIBLE) {
+            if (::chatTopBar.isInitialized) chatTopBar.visibility = View.GONE
+            conversationSidePanel.bringToFront()
+        } else if (::chatTopBar.isInitialized && chatTopBar.visibility == View.VISIBLE) {
+            chatTopBar.bringToFront()
+        }
         if (::cardBackButton.isInitialized && cardBackButton.visibility == View.VISIBLE) cardBackButton.bringToFront()
         if (maxDurationMs > 0L) {
             val r = Runnable { hideWebTransitionVeil(0L) }
@@ -5782,6 +5970,10 @@ class MainActivity : AppCompatActivity() {
             val isSettings = obj.optBoolean("isSettings", false)
             val settingsInjected = obj.optBoolean("settingsInjected", false)
             val isPlugins = obj.optBoolean("isPlugins", false)
+            val isMarketDetail = obj.optBoolean("isMarketDetail", false)
+            if (::nativePluginsView.isInitialized) {
+                nativePluginsView.setWebMarketDetailActive(isPlugins && isMarketDetail)
+            }
             val isAutomations = obj.optBoolean("isAutomations", false)
             val isConnecting = obj.optBoolean("isConnecting", false)
             val isSignedOut = obj.optBoolean("isSignedOut", false)
@@ -5989,6 +6181,14 @@ class MainActivity : AppCompatActivity() {
         val now = System.currentTimeMillis()
         if (outboxInFlightId != null || now - lastOutboxDispatchAt < 2500L) return
         val first = OutboxStore.list(this).firstOrNull() ?: return
+        if (isPcBridgeLocalCommand(first.text)) {
+            OutboxStore.remove(this, first.id)
+            handlePcBridgeLocalCommand()
+            if (OutboxStore.count(this) > 0) {
+                uiHandler.postDelayed({ maybeFlushOutbox(currentCid) }, 1400L)
+            }
+            return
+        }
         lastOutboxDispatchAt = now
         val targetTail = first.conversationId.substringAfterLast('~')
         val curTail = currentCid.substringAfterLast('~')
@@ -6021,6 +6221,7 @@ class MainActivity : AppCompatActivity() {
     private fun pushSubpage(view: ShellSubPageView) {
         val previous = subpageStack.lastOrNull()
         view.palette = ShellPalette.of(currentDark)
+        view.setPadding(0, lastSubpageTopInset, 0, 0)
         view.onBack = { popSubpage() }
         if (!subpageStack.contains(view)) {
             subpageStack.addLast(view)
@@ -8040,6 +8241,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         BridgeClient.clearContextCache()
+        onboardingPromptedForSession = false
+        closeOnboardingOverlay(completed = false, refreshMain = false)
         val result = WebViewHolder.switchAccount(this, headlessEngineHost, target)
         result.webView.webViewClient = createMainWebViewClient()
         val cachedConvs = ShellCache.conversationsJson(this, target.id)
