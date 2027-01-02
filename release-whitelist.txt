@@ -47,6 +47,11 @@ app/src/main/java/com/antigravity/remoteapp/NetworkMonitor.kt
 app/src/main/java/com/antigravity/remoteapp/NotificationActionReceiver.kt
 app/src/main/java/com/antigravity/remoteapp/NotificationSettingsView.kt
 app/src/main/java/com/antigravity/remoteapp/OutboxStore.kt
+app/src/main/java/com/antigravity/remoteapp/PhoneAgentConfig.kt
+app/src/main/java/com/antigravity/remoteapp/PhoneAgentEngine.kt
+app/src/main/java/com/antigravity/remoteapp/PhoneAgentLlmClient.kt
+app/src/main/java/com/antigravity/remoteapp/PhoneAgentSettingsView.kt
+app/src/main/java/com/antigravity/remoteapp/PhoneAgentView.kt
 app/src/main/java/com/antigravity/remoteapp/ProfileView.kt
 app/src/main/java/com/antigravity/remoteapp/PushService.kt
 app/src/main/java/com/antigravity/remoteapp/QrPayloadParser.kt

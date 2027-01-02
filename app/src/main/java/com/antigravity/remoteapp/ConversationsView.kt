@@ -1055,19 +1055,22 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                 else -> item.pinned
             }
             val nextUnread = unreadOverride ?: item.unread
-            if (resolvedPinned != item.pinned || nextUnread != item.unread) {
-                item.copy(pinned = resolvedPinned, unread = nextUnread)
+            val notifTs = AlertNotificationManager.getNotificationTimestamp(context, item.id)
+            val effectiveUpdatedAt = maxOf(item.updatedAt, notifTs)
+            if (resolvedPinned != item.pinned || nextUnread != item.unread || effectiveUpdatedAt != item.updatedAt) {
+                item.copy(pinned = resolvedPinned, unread = nextUnread, updatedAt = effectiveUpdatedAt)
             } else item
         }
         val customRank = HashMap<String, Int>(customOrder.size)
         customOrder.forEachIndexed { idx, id -> customRank[id] = idx }
         val baseIndex = HashMap<String, Int>(withOverrides.size)
         withOverrides.forEachIndexed { idx, it -> baseIndex[it.id] = idx }
+        val nowMs = System.currentTimeMillis()
 
         // Official 3-section structure:
         // 0 = Pinned (custom manual drag order -> PC pin order -> original order)
         // 1 = Running (non-pinned running, newest first)
-        // 2 = Idle (non-pinned idle, strictly newest first)
+        // 2 = Idle (non-pinned idle, strictly newest / most-recently-notified first)
         return withOverrides.sortedWith { a, b ->
             val sa = itemSection(a)
             val sb = itemSection(b)
@@ -1085,7 +1088,11 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                     (baseIndex[a.id] ?: 0).compareTo(baseIndex[b.id] ?: 0)
                 }
                 else -> {
-                    val timeCmp = b.updatedAt.compareTo(a.updatedAt)
+                    // An unread item with blank web timeText (updatedAt == 0) must not sink to the bottom:
+                    // treat it as recent (just behind explicitly notified items at nowMs).
+                    val ta = if (a.updatedAt > 0L) a.updatedAt else if (a.unread) nowMs - 1_000L else 0L
+                    val tb = if (b.updatedAt > 0L) b.updatedAt else if (b.unread) nowMs - 1_000L else 0L
+                    val timeCmp = tb.compareTo(ta)
                     if (timeCmp != 0) timeCmp
                     else (baseIndex[a.id] ?: 0).compareTo(baseIndex[b.id] ?: 0)
                 }
@@ -1977,7 +1984,19 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         renderList()
     }
 
+    private val notificationListener: (String, Long) -> Unit = { _, _ ->
+        renderList()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        AlertNotificationManager.onNotificationRecorded = notificationListener
+    }
+
     override fun onDetachedFromWindow() {
+        if (AlertNotificationManager.onNotificationRecorded === notificationListener) {
+            AlertNotificationManager.onNotificationRecorded = null
+        }
         menuRestoreOnDismiss = false
         menuPopup?.dismiss()
         menuPopup = null

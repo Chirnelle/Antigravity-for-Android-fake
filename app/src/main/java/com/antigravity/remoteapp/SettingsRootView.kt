@@ -15,6 +15,7 @@ class SettingsRootView(context: Context) : ShellSubPageView(context, R.string.pr
     var onOpenConnection: (() -> Unit)? = null
     var onOpenNotifications: (() -> Unit)? = null
     var onOpenDataStorage: (() -> Unit)? = null
+    var onOpenPhoneAgent: (() -> Unit)? = null
 
     private val rows = ArrayList<ShellRowView>()
     private val projectsCard: LinearLayout
@@ -54,6 +55,8 @@ class SettingsRootView(context: Context) : ShellSubPageView(context, R.string.pr
         addCardItem(appCard, R.drawable.ic_link, "Connection") { onOpenConnection?.invoke() }
         addCardDivider(appCard)
         addCardItem(appCard, R.drawable.ic_storage, "Data & Storage") { onOpenDataStorage?.invoke() }
+        addCardDivider(appCard)
+        addCardItem(appCard, R.drawable.ic_gemini_sparkle, "Phone Agent") { onOpenPhoneAgent?.invoke() }
 
         applyPalette()
     }

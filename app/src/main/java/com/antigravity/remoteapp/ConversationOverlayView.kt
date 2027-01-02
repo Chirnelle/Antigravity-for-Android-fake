@@ -1364,6 +1364,15 @@ class ConversationOverlayView(context: Context) : LinearLayout(context) {
                 )
             )
         }
+        list.addView(
+            menuRow(
+                iconRes = R.drawable.ic_gemini_sparkle,
+                title = "This Phone",
+                subtitle = "Runs locally on this phone",
+                selected = false,
+                onClick = { listener?.onMachineSelected("phone", "This Phone") }
+            )
+        )
         list.addView(menuDivider())
         list.addView(
             menuRow(

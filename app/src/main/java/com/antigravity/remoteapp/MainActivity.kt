@@ -196,6 +196,8 @@ class MainActivity : AppCompatActivity() {
     private var settingsFallbackView: SettingsFallbackView? = null
     private var settingsRootView: SettingsRootView? = null
     private var dataStorageView: DataStorageSettingsView? = null
+    private var phoneAgentView: PhoneAgentView? = null
+    private var phoneAgentSettingsView: PhoneAgentSettingsView? = null
 
     private var currentMode: ShellMode = ShellMode.CONVERSATIONS
     private var currentTab: ShellTab = ShellTab.CONVERSATIONS
@@ -750,6 +752,21 @@ class MainActivity : AppCompatActivity() {
             if (!uris.isNullOrEmpty()) attachPickedUris(uris)
         }
 
+    private val phoneAgentFolderLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            PhoneAgentConfig.addAllowedTreeUri(this, uri.toString())
+            PhoneAgentConfig.setAllowFileAccess(this, true)
+            phoneAgentSettingsView?.refreshAll()
+            phoneAgentView?.refreshHeaderState()
+        }
+
 
     private val notificationPermissionLauncher: ActivityResultLauncher<String> =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -1090,6 +1107,7 @@ class MainActivity : AppCompatActivity() {
             selectedTab = currentTab
             onTabSelected = { tab -> selectTab(tab) }
             onNewChatClick = { openNewChatCard() }
+            onNewChatLongPress = { openPhoneAgentSubpage() }
         }
         chromeLayer.addView(navBar)
 
@@ -1768,6 +1786,11 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onMachineSelected(id: String, label: String) {
+        if (id == "phone") {
+            leaveNativeConversation()
+            openPhoneAgentSubpage()
+            return
+        }
                     WebViewHolder.postToAppFrame(
                         JSONObject().put("cmd", "selectNewChatMachine").put("value", id).put("label", label).put("user", true)
                     )
@@ -2340,6 +2363,8 @@ class MainActivity : AppCompatActivity() {
         settingsFallbackView?.palette = palette
         settingsRootView?.palette = palette
         dataStorageView?.palette = palette
+        phoneAgentView?.palette = palette
+        phoneAgentSettingsView?.palette = palette
         for (page in subpageStack) {
             page.palette = palette
         }
@@ -5512,6 +5537,7 @@ class MainActivity : AppCompatActivity() {
             sv.onOpenConnection = { openConnectionSubpage() }
             sv.onOpenNotifications = { openNotificationsSubpage() }
             sv.onOpenDataStorage = { openDataStorageSubpage() }
+            sv.onOpenPhoneAgent = { openPhoneAgentSettingsSubpage() }
             settingsRootView = sv
         }
         if (::conversationOverlay.isInitialized) {
@@ -5525,6 +5551,56 @@ class MainActivity : AppCompatActivity() {
             dataStorageView = it
             it.onDomDumpRequested = { requestDomDump() }
         }
+        view.refreshAll()
+        pushSubpage(view)
+    }
+
+    private fun openPhoneAgentSubpage() {
+        leaveNativeConversation()
+        val bridge = object : PhoneAgentHostBridge {
+            override fun listRecentConversations(): List<String> =
+                conversationsView.currentItems().take(20).map { it.title }
+
+            override fun openAppTarget(target: String): Boolean {
+                when (target.trim().lowercase()) {
+                    "conversations" -> {
+                        popSubpage()
+                        selectTab(ShellTab.CONVERSATIONS)
+                    }
+                    "automations" -> {
+                        popSubpage()
+                        selectTab(ShellTab.AUTOMATIONS)
+                    }
+                    "plugins" -> {
+                        popSubpage()
+                        selectTab(ShellTab.PLUGINS)
+                    }
+                    "meow" -> {
+                        popSubpage()
+                        selectTab(ShellTab.MEOW)
+                    }
+                    "terminal" -> {
+                        popSubpage()
+                        openTerminalWithAuth()
+                    }
+                    else -> return false
+                }
+                return true
+            }
+        }
+        val view = phoneAgentView ?: PhoneAgentView(this, bridge).also { phoneAgentView = it }
+        view.onOpenSettings = { openPhoneAgentSettingsSubpage() }
+        view.onCloseAgent = { popSubpage() }
+        view.refreshHeaderState()
+        pushSubpage(view)
+    }
+
+    private fun openPhoneAgentSettingsSubpage() {
+        val view = phoneAgentSettingsView ?: PhoneAgentSettingsView(this).also {
+            phoneAgentSettingsView = it
+        }
+        view.onRequestAddFolder = { phoneAgentFolderLauncher.launch(null) }
+        view.onConfigChanged = { phoneAgentView?.refreshHeaderState() }
         view.refreshAll()
         pushSubpage(view)
     }

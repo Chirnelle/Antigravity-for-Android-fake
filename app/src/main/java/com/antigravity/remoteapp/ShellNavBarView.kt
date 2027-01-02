@@ -37,6 +37,7 @@ internal class ShellNavBarView(context: Context) : FrameLayout(context) {
 
     var onTabSelected: ((ShellTab) -> Unit)? = null
     var onNewChatClick: (() -> Unit)? = null
+    var onNewChatLongPress: (() -> Unit)? = null
 
     private data class ItemHolder(
         val tab: ShellTab,
@@ -97,6 +98,15 @@ internal class ShellNavBarView(context: Context) : FrameLayout(context) {
             outlineProvider = ovalOutlineProvider()
             elevation = context.resources.displayMetrics.density * 3f
             setOnClickListener { onNewChatClick?.invoke() }
+            setOnLongClickListener {
+                val handler = onNewChatLongPress ?: return@setOnLongClickListener false
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                animate().scaleX(0.86f).scaleY(0.86f).setDuration(80L).withEndAction {
+                    animate().scaleX(1f).scaleY(1f).setDuration(180L).start()
+                }.start()
+                handler.invoke()
+                true
+            }
         }
         fabIcon.apply {
             setImageResource(R.drawable.ic_new_chat)

@@ -47,6 +47,88 @@ object AlertNotificationManager {
     private val stateLock = Any()
     private val lastLoudAlertAt = ConcurrentHashMap<String, Long>()
     private val activeGroups = ConcurrentHashMap<String, Long>()
+    private const val PREF_NOTIFIED_TS = "notified_conversation_ts_json"
+    private const val MAX_NOTIFIED_TS_ENTRIES = 200
+    private val notifiedTsCache = ConcurrentHashMap<String, Long>()
+    @Volatile private var notifiedTsLoaded = false
+    @Volatile var onNotificationRecorded: ((cid: String, ts: Long) -> Unit)? = null
+
+    private val DEEP_LINK_CID_RE = Regex("/c/([a-zA-Z0-9_~-]+)")
+
+    fun extractCanonicalConversationId(sessionId: String, deepLink: String = ""): String {
+        val rawSid = sessionId.trim()
+        if (rawSid.isNotEmpty()) {
+            val noAuto = rawSid.removeSuffix(":auto")
+            val canon = noAuto.substringAfterLast('~').trim()
+            if (canon.isNotEmpty()) return canon
+        }
+        val m = DEEP_LINK_CID_RE.find(deepLink.trim())
+        if (m != null) {
+            val canon = m.groupValues[1].substringAfterLast('~').trim()
+            if (canon.isNotEmpty()) return canon
+        }
+        return ""
+    }
+
+    private fun ensureNotifiedTsLoaded(context: Context) {
+        if (notifiedTsLoaded) return
+        synchronized(stateLock) {
+            if (notifiedTsLoaded) return
+            try {
+                val raw = AppPrefs.get(context.applicationContext).getString(PREF_NOTIFIED_TS, "").orEmpty()
+                if (raw.isNotBlank()) {
+                    val obj = org.json.JSONObject(raw)
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = obj.optLong(k, 0L)
+                        if (k.isNotBlank() && v > 0L) notifiedTsCache[k] = v
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            notifiedTsLoaded = true
+        }
+    }
+
+    fun recordNotificationActivity(
+        context: Context,
+        sessionId: String,
+        deepLink: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val app = context.applicationContext
+        val cid = extractCanonicalConversationId(sessionId, deepLink)
+        if (cid.isEmpty()) return
+        ensureNotifiedTsLoaded(app)
+        val prev = notifiedTsCache[cid] ?: 0L
+        val next = maxOf(prev, nowMs)
+        notifiedTsCache[cid] = next
+        synchronized(stateLock) {
+            try {
+                val entries = notifiedTsCache.entries.sortedByDescending { it.value }.take(MAX_NOTIFIED_TS_ENTRIES)
+                if (notifiedTsCache.size > MAX_NOTIFIED_TS_ENTRIES) {
+                    notifiedTsCache.clear()
+                    for ((k, v) in entries) notifiedTsCache[k] = v
+                }
+                val obj = org.json.JSONObject()
+                for ((k, v) in entries) obj.put(k, v)
+                AppPrefs.get(app).edit().putString(PREF_NOTIFIED_TS, obj.toString()).apply()
+            } catch (_: Exception) {
+            }
+        }
+        val cb = onNotificationRecorded
+        if (cb != null) {
+            android.os.Handler(android.os.Looper.getMainLooper()).post { cb(cid, next) }
+        }
+    }
+
+    fun getNotificationTimestamp(context: Context, conversationId: String): Long {
+        val cid = conversationId.substringAfterLast('~').trim()
+        if (cid.isEmpty()) return 0L
+        ensureNotifiedTsLoaded(context)
+        return notifiedTsCache[cid] ?: 0L
+    }
 
     fun officialRawId(context: Context, kind: String): Int {
         val name = if (isChoiceEvent(kind)) "ag_sound_input" else "ag_sound_complete"
@@ -333,6 +415,7 @@ object AlertNotificationManager {
         eventType: String = ""
     ): Boolean {
         val app = context.applicationContext
+        recordNotificationActivity(app, sessionId, deepLink)
         ensureChannels(app)
         if (!canPostNotifications(app)) {
             Log.w(TAG, "Notification permission not granted; alert skipped")

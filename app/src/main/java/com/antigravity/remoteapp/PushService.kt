@@ -64,6 +64,7 @@ class PushService : FirebaseMessagingService() {
         warmConnectionForPush(message)
         val isStateEvent = eventType == EVENT_TASK_START || eventType == "done" || eventType == "choice" || eventType == "task_done"
         if (isStateEvent) {
+            AlertNotificationManager.recordNotificationActivity(applicationContext, sessionId, deepLink)
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 ConnectionSupervisor.start(applicationContext)
                 ConnectionSupervisor.silentRefresh()
