@@ -72,7 +72,45 @@ object WebViewHolder {
     private var webView: WebView? = null
     private var hasRequestedLoad = false
 
-    const val MAX_HOT_SESSIONS = 3
+    private const val DEFAULT_HOT_SESSIONS = 4
+    private const val HIGH_RAM_HOT_SESSIONS = 5
+
+    /** Keeps one extra hot WebView on 12 GB+ devices, where RAM is plentiful. */
+    private fun maxHotSessions(): Int = try {
+        val am = appContext?.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        if (am != null) {
+            val mi = android.app.ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            if (mi.totalMem >= 11L * 1024L * 1024L * 1024L) HIGH_RAM_HOT_SESSIONS else DEFAULT_HOT_SESSIONS
+        } else {
+            DEFAULT_HOT_SESSIONS
+        }
+    } catch (_: Throwable) {
+        DEFAULT_HOT_SESSIONS
+    }
+
+    /** Account ids that the PC-side client reports as currently logged in. */
+    @Volatile
+    private var pcLoggedInAccountIds: Set<String> = emptySet()
+
+    @Volatile var onBackgroundConversationsSynced: ((String) -> Unit)? = null
+
+    fun setPcLoggedInAccountIds(ids: Set<String>) {
+        pcLoggedInAccountIds = ids.toSet()
+    }
+
+    fun getPcLoggedInAccountIds(): Set<String> = pcLoggedInAccountIds
+
+    /**
+     * Resident priority for a hot session: active foreground (3) > PC-logged-in (2) >
+     * locally signed-in (1) > everything else (0).
+     */
+    private fun keepPriority(session: AccountWebSession): Int {
+        if (session.accountId == activeAccountId) return 3
+        if (session.accountId in pcLoggedInAccountIds) return 2
+        if (appContext?.let { AccountRegistry.findById(it, session.accountId)?.isSignedIn() } == true) return 1
+        return 0
+    }
 
     data class SwitchResult(val webView: WebView, val wasHot: Boolean)
 
@@ -163,10 +201,12 @@ object WebViewHolder {
     }
 
     private fun evictIfOverCapLocked(excludeAccountId: String) {
-        while (sessions.size > MAX_HOT_SESSIONS) {
+        while (sessions.size > maxHotSessions()) {
             val victim = sessions.values
                 .filter { it.accountId != excludeAccountId && it.accountId != activeAccountId }
-                .minByOrNull { it.lastUsedAt }
+                .minWithOrNull(
+                    compareBy<AccountWebSession> { keepPriority(it) }.thenBy { it.lastUsedAt }
+                )
                 ?: break
             sessions.remove(victim.accountId)
             try {
@@ -252,7 +292,10 @@ object WebViewHolder {
         runOnMain {
             val inactive = sessions.values
                 .filter { it.accountId != activeAccountId }
-                .sortedByDescending { it.lastUsedAt }
+                .sortedWith(
+                    compareByDescending<AccountWebSession> { keepPriority(it) }
+                        .thenByDescending { it.lastUsedAt }
+                )
             if (inactive.size <= keepInactiveCount) return@runOnMain
             for (victim in inactive.drop(keepInactiveCount)) {
                 sessions.remove(victim.accountId)
@@ -263,6 +306,30 @@ object WebViewHolder {
                     Log.i(TAG, "Trimmed background WebView session=${victim.accountId}")
                 } catch (_: Exception) {}
             }
+        }
+    }
+
+    /**
+     * Warms (or refreshes) a background hot WebView for [slot] without ever attaching it to a
+     * visible container or changing [activeAccountId], so switches to it are instant.
+     */
+    fun ensureBackgroundHotSession(app: Context, slot: AccountSlot) {
+        runOnMain {
+            val application = app.applicationContext
+            appContext = application
+            val existing = sessions[slot.id]
+            if (existing != null) {
+                existing.lastUsedAt = System.currentTimeMillis()
+                if (!existing.hasRequestedLoad) {
+                    existing.hasRequestedLoad = true
+                    existing.webView.loadUrl(sanitizeBootUrl(slot.lastOfficialUrl))
+                }
+            } else {
+                val session = createSession(application, slot)
+                session.hasRequestedLoad = true
+                session.webView.loadUrl(sanitizeBootUrl(slot.lastOfficialUrl))
+            }
+            Log.i(TAG, "Warmed background WebView session=${slot.id} (pcPriority=${slot.id in pcLoggedInAccountIds})")
         }
     }
 
@@ -812,6 +879,8 @@ object WebViewHolder {
                         val data = obj.optString("data", "")
                         if (data.isNotBlank() && data.length <= 120_000) {
                             ShellCache.saveConversations(app, data, session.accountId)
+                            val bgCb = onBackgroundConversationsSynced
+                            if (bgCb != null) runOnMain { bgCb(session.accountId) }
                         }
                     }
                     "profile" -> {

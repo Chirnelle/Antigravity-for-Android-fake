@@ -911,83 +911,105 @@ def _watch_tunnel_output(proc: subprocess.Popen, on_ready_url) -> None:
         pass
 
 
-def install_startup_task() -> int:
-    """Remove legacy boot/login startup entries; bridge lifecycle is now plugin-managed.
+def _existing_autostart_pid() -> int:
+    try:
+        raw = PID_FILE.read_text(encoding="utf-8", errors="ignore").strip()
+        pid = int(raw) if raw.isdigit() else 0
+    except Exception:
+        return 0
+    if pid <= 0 or pid == os.getpid():
+        return 0
+    if not _process_alive(pid):
+        return 0
+    if sys.platform.startswith("linux"):
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
+            if "bridge_autostart.py" not in cmdline:
+                return 0
+        except OSError:
+            return 0
+    return pid
 
-    The bundled Antigravity plugin MCP server starts and supervises pc/bridge_autostart.py
-    in real time whenever Antigravity opens, and stops it when Antigravity closes. This
-    command is kept for compatibility and cleans up old systemd/XDG/Windows Startup entries
-    instead of registering boot-time startup.
+
+def install_startup_task() -> int:
+    """Install a resilient OS-level user guardian for pc/bridge_autostart.py.
+
+    Survives abnormal Antigravity restarts (e.g. offline installer close/patch/reopen
+    or plugin reloads). Zero idle network traffic when Antigravity is closed because
+    bridge_autostart.py only starts bridge_server.py and tunnels while Antigravity is
+    running and signed in.
     """
-    removed: list[str] = []
+    script_path = Path(__file__).resolve()
     if sys.platform.startswith("linux"):
         unit_name = "antigravity-remote-bridge.service"
         unit_dir = Path.home() / ".config" / "systemd" / "user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
         unit_path = unit_dir / unit_name
-        wants_path = unit_dir / "default.target.wants" / unit_name
-        if unit_path.is_file() or wants_path.exists():
+        py_exec = _find_python_console() or sys.executable
+        unit_text = (
+            "[Unit]\n"
+            "Description=Antigravity Remote PC Bridge Guardian\n"
+            "After=network-online.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"WorkingDirectory={script_path.parent}\n"
+            f"ExecStart={py_exec} {script_path}\n"
+            "Restart=always\n"
+            "RestartSec=3\n"
+            "Environment=PYTHONUNBUFFERED=1\n"
+            "Environment=AG_BRIDGE_GUARDIAN=1\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
+        unit_path.write_text(unit_text, encoding="utf-8")
+        # Stop any legacy plugin-owned child autostart so systemd cleanly owns the singleton.
+        old_pid = _existing_autostart_pid()
+        if old_pid > 0:
             try:
-                subprocess.run(
-                    ["systemctl", "--user", "disable", "--now", unit_name],
-                    capture_output=True, text=True, timeout=10, check=False,
-                )
+                os.kill(old_pid, signal.SIGTERM)
+                time.sleep(0.5)
             except Exception:
                 pass
-            for entry in (wants_path, unit_path):
-                try:
-                    if entry.is_symlink() or entry.is_file():
-                        entry.unlink(missing_ok=True)
-                        removed.append(str(entry))
-                except Exception:
-                    pass
-            try:
-                subprocess.run(
-                    ["systemctl", "--user", "daemon-reload"],
-                    capture_output=True, text=True, timeout=10, check=False,
-                )
-            except Exception:
-                pass
-        desktop_path = Path.home() / ".config" / "autostart" / "antigravity-remote-bridge.desktop"
         try:
-            if desktop_path.exists():
-                desktop_path.unlink(missing_ok=True)
-                removed.append(str(desktop_path))
-        except Exception:
-            pass
-        try:
-            subprocess.run(
-                ["loginctl", "disable-linger"],
-                capture_output=True, text=True, timeout=10, check=False,
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True, timeout=10, check=False)
+            res = subprocess.run(
+                ["systemctl", "--user", "enable", "--now", unit_name],
+                capture_output=True, text=True, timeout=15, check=False,
             )
-        except Exception:
-            pass
+            subprocess.run(
+                ["systemctl", "--user", "restart", unit_name],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            if res.returncode == 0:
+                print(f"Installed and started systemd user guardian: {unit_path}")
+                return 0
+            print(f"NOTICE: systemctl enable returned {res.returncode}: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+        except Exception as exc:
+            print(f"NOTICE: systemd user setup skipped: {exc}", file=sys.stderr)
+        return 0
     elif sys.platform == "win32":
+        pyw = _find_pythonw() or sys.executable
         appdata = os.environ.get("APPDATA", "").strip()
         if appdata:
-            vbs_path = (
-                Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-                / "AntigravityBridgeAutoStart.vbs"
+            startup_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+            startup_dir.mkdir(parents=True, exist_ok=True)
+            vbs_path = startup_dir / "AntigravityBridgeAutoStart.vbs"
+            vbs_content = (
+                'Set WshShell = CreateObject("WScript.Shell")\r\n'
+                f'WshShell.Run """{pyw}"" ""{script_path}""", 0, False\r\n'
             )
+            vbs_path.write_text(vbs_content, encoding="utf-8")
+            print(f"Installed Windows startup guardian: {vbs_path}")
+        if _existing_autostart_pid() <= 0:
             try:
-                if vbs_path.exists():
-                    vbs_path.unlink(missing_ok=True)
-                    removed.append(str(vbs_path))
-            except Exception:
-                pass
-    else:
-        print("Plugin-managed auto-start is supported on Windows and Linux.")
+                flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.Popen([pyw, str(script_path)], cwd=str(script_path.parent), creationflags=flags)
+            except Exception as exc:
+                print(f"NOTICE: could not launch background guardian: {exc}", file=sys.stderr)
         return 0
-    if removed:
-        print("Removed legacy boot/login startup entries:")
-        for entry in removed:
-            print(f"  - {entry}")
-    print(
-        "Antigravity Remote Bridge now auto-starts and is maintained in real time by the "
-        "bundled plugin MCP server whenever Antigravity opens; no boot/login startup entry "
-        "is needed."
-    )
-    return 0
-
+    else:
+        print("Resilient guardian auto-start is supported on Linux and Windows.")
+        return 0
 
 def _read_named_tunnel_token() -> str:
     env_tok = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
@@ -1068,6 +1090,21 @@ def main() -> int:
         os.environ.pop(stale_key, None)
 
     ensure_token()
+    is_guardian = os.environ.get("AG_BRIDGE_GUARDIAN", "").strip() == "1"
+    existing = _existing_autostart_pid()
+    if existing > 0:
+        if is_guardian:
+            try:
+                os.kill(existing, signal.SIGTERM)
+                for _ in range(15):
+                    if not _process_alive(existing):
+                        break
+                    time.sleep(0.1)
+            except Exception:
+                pass
+        else:
+            print(f"Antigravity Remote Bridge guardian already running (pid={existing}); exiting duplicate.")
+            return 0
     PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
 
     def _on_sigusr1(signum, frame) -> None:

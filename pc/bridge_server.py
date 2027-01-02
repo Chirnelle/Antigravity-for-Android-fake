@@ -50,6 +50,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -62,6 +63,20 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import trust_store  # noqa: E402  (local module living in pc/)
+
+TRUST_STORE_FILE = SCRIPT_DIR / "trusted-devices.json"
+TRUST_STORE = trust_store.TrustedDeviceStore(TRUST_STORE_FILE)
+PC_DEVICE_ID = trust_store.get_pc_device_id(SCRIPT_DIR)
+PC_COMPUTER_NAME = trust_store.get_computer_name(PC_DEVICE_ID)
+
+
+def _pc_fingerprint() -> str:
+    return trust_store.get_fingerprint(PC_DEVICE_ID, TOKEN or "")
+
+
 UUID_RE = re.compile(r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$", re.IGNORECASE)
 SESSION_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
@@ -977,6 +992,75 @@ def _authorized(handler: BaseHTTPRequestHandler, query: dict) -> bool:
     return hmac.compare_digest(supplied.encode("utf-8"), TOKEN.encode("utf-8"))
 
 
+def _extract_supplied_token(handler: BaseHTTPRequestHandler, query: dict) -> str:
+    supplied = handler.headers.get("X-Bridge-Token", "").strip()
+    if not supplied:
+        supplied = (query.get("token") or [""])[0].strip()
+    if not supplied:
+        raw_cookie = handler.headers.get("Cookie", "")
+        for part in raw_cookie.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "ag_bridge_tok" and v.strip():
+                supplied = v.strip()
+                break
+    return supplied
+
+
+def _extract_account_hashes(handler: BaseHTTPRequestHandler) -> set[str]:
+    hashes: set[str] = set()
+    for header in ("X-Account-Hashes", "X-Account-Hash"):
+        raw = handler.headers.get(header, "")
+        if raw:
+            hashes |= set(trust_store.parse_account_hashes(raw))
+    return hashes
+
+
+def _authorize_request(
+    handler: BaseHTTPRequestHandler, query: dict, peer: str
+) -> tuple[str, dict | None, dict]:
+    pc_acct = trust_store.read_pc_active_account()
+    if ALLOW_NO_TOKEN:
+        return ("local_admin", None, pc_acct)
+    supplied = _extract_supplied_token(handler, query)
+    if not supplied:
+        return ("unauthorized", None, pc_acct)
+    st, dev = TRUST_STORE.authenticate(
+        supplied,
+        ag_running=bool(pc_acct.get("ag_running")),
+        current_ag_session_id=str(pc_acct.get("ag_session_id") or ""),
+    )
+    if st == "ok":
+        return ("trusted_device", dev, pc_acct)
+    if st == "trust_expired":
+        return ("trust_expired", None, pc_acct)
+    if TOKEN and hmac.compare_digest(
+        supplied.encode("utf-8"), TOKEN.encode("utf-8")
+    ):
+        if _is_loopback_peer(peer):
+            return ("local_admin", None, pc_acct)
+        return ("trust_required", None, pc_acct)
+    return ("unauthorized", None, pc_acct)
+
+
+def _pair_info_payload(pc_acct: dict | None = None) -> dict:
+    import socket
+
+    acct = pc_acct or trust_store.read_pc_active_account()
+    return {
+        "ok": True,
+        "pc_device_id": PC_DEVICE_ID,
+        "computer_name": PC_COMPUTER_NAME,
+        "hostname": socket.gethostname(),
+        "fingerprint": _pc_fingerprint(),
+        "version": VERSION,
+        "ag_running": bool(acct.get("ag_running")),
+        "signed_in": bool(acct.get("signed_in")),
+        "active_account_hash": str(acct.get("email_hash") or ""),
+        "active_account_hint": str(acct.get("email_hint") or ""),
+        "pair_window_open": _lan_pair_window_open(),
+    }
+
+
 def _first(query: dict, *keys: str) -> str:
     for key in keys:
         values = query.get(key)
@@ -1336,12 +1420,21 @@ def _sse_release() -> None:
             _sse_active -= 1
 
 
-def _health_payload() -> dict:
+def _health_payload(
+    auth_role: str = "local_admin",
+    device: dict | None = None,
+    supplied_hashes: set[str] | None = None,
+    pc_acct: dict | None = None,
+) -> dict:
     fcm_configured, fcm_token_suffix = _fcm_health_info()
     try:
         active_terminals = len(MANAGER.list_sessions()) if MANAGER is not None else 0
     except Exception:
         active_terminals = 0
+    acct = pc_acct or trust_store.read_pc_active_account()
+    eff_hashes = set(supplied_hashes or ()) | set(
+        (device or {}).get("account_hashes") or ()
+    )
     return {
         "ok": True,
         "service": "antigravity-pc-bridge",
@@ -1356,6 +1449,26 @@ def _health_payload() -> dict:
         "fcm_token_suffix": fcm_token_suffix,
         "fcm_client_config_available": _fcm_client_config_available(),
         "pair_supported": True,
+        "pc_device_id": PC_DEVICE_ID,
+        "computer_name": PC_COMPUTER_NAME,
+        "hostname": socket.gethostname(),
+        "fingerprint": _pc_fingerprint(),
+        "ag_running": bool(acct.get("ag_running")),
+        "signed_in": bool(acct.get("signed_in")),
+        "active_account_hash": str(acct.get("email_hash") or ""),
+        "active_account_hint": str(acct.get("email_hint") or ""),
+        "account_matched": (
+            True
+            if auth_role == "local_admin"
+            else bool(
+                acct.get("ag_running")
+                and acct.get("signed_in")
+                and acct.get("email_hash")
+                and acct.get("email_hash") in eff_hashes
+            )
+        ),
+        "trust_mode": str((device or {}).get("trust_mode") or auth_role),
+        "trusted_at": int(float((device or {}).get("trusted_at") or 0)),
         "time": round(time.time(), 3),
         "uptime_sec": round(max(0.0, time.time() - SERVER_STARTED_AT), 1),
     }
@@ -1683,7 +1796,14 @@ def _identity_mac(nonce: str) -> str:
     return hmac.new(TOKEN.encode("utf-8"), ("ag-bridge-identity:" + nonce).encode("utf-8"), "sha256").hexdigest()
 
 
-def _pair_exchange(pair_code: str, device_id: str, device_name: str, peer: str) -> dict:
+def _pair_exchange(
+    pair_code: str,
+    device_id: str,
+    device_name: str,
+    peer: str,
+    trust_mode: str = "permanent",
+    account_hashes: set[str] | None = None,
+) -> dict:
     with _pair_lock:
         code = str(_pair_state.get("code") or "")
         expires_at = float(_pair_state.get("expires_at") or 0.0)
@@ -1706,13 +1826,47 @@ def _pair_exchange(pair_code: str, device_id: str, device_name: str, peer: str) 
             raise ApiError(401, "invalid_pair_code")
         if not TOKEN:
             raise ApiError(409, "token_not_configured")
+    pc_acct = trust_store.read_pc_active_account(force=True)
+    if (
+        not pc_acct.get("ag_running")
+        or not pc_acct.get("signed_in")
+        or not pc_acct.get("email_hash")
+    ):
+        raise ApiError(403, "pc_signed_out")
+    hashes = set(account_hashes or ())
+    if not hashes or pc_acct["email_hash"] not in hashes:
+        raise ApiError(403, "account_mismatch")
+    reg = TRUST_STORE.register_device(
+        device_id,
+        device_name,
+        trust_mode,
+        hashes,
+        ag_session_id=str(pc_acct.get("ag_session_id") or ""),
+    )
+    with _pair_lock:
         _pair_state.update(code="", expires_at=0.0, fails=0)
     _close_lan_pair_window()
-    audit("pair_exchange_ok", peer=peer, device_id=device_id or None)
+    audit(
+        "pair_exchange_ok",
+        peer=peer,
+        device_id=reg.get("device_id") or device_id or None,
+    )
     return {
         "ok": True,
-        "token": TOKEN,
-        "token_id": "primary",
+        "token": reg["device_token"],
+        "device_token": reg["device_token"],
+        "token_id": reg["device_id"],
+        "pc_device_id": PC_DEVICE_ID,
+        "computer_name": PC_COMPUTER_NAME,
+        "hostname": socket.gethostname(),
+        "fingerprint": _pc_fingerprint(),
+        "trust_mode": reg["trust_mode"],
+        "trusted_at": reg["trusted_at"],
+        "grace_seconds": reg["grace_seconds"],
+        "ag_running": True,
+        "signed_in": True,
+        "active_account_hash": pc_acct["email_hash"],
+        "active_account_hint": pc_acct["email_hint"],
         "server_version": VERSION,
     }
 
@@ -3097,7 +3251,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         if not ALLOW_NO_TOKEN and TOKEN:
-            self.send_header("Set-Cookie", f"ag_bridge_tok={TOKEN}; Path=/ui-plugin/; HttpOnly; SameSite=Lax")
+            cookie_tok = getattr(self, "_supplied_token", "") or TOKEN
+            self.send_header("Set-Cookie", f"ag_bridge_tok={cookie_tok}; Path=/ui-plugin/; HttpOnly; SameSite=Lax")
         self.end_headers()
         self.wfile.write(data)
 
@@ -3127,11 +3282,30 @@ class BridgeHandler(BaseHTTPRequestHandler):
         peer = self._peer()
         try:
             if path == "/health" and method == "GET":
-                if not _authorized(self, query):
+                auth_role, auth_device, pc_acct = _authorize_request(self, query, peer)
+                if auth_role in ("trust_required", "trust_expired"):
+                    payload = _pair_info_payload(pc_acct)
+                    payload.update({"ok": False, "error": auth_role})
+                    self._send_json(401, payload)
+                    return
+                if auth_role == "unauthorized":
                     audit("auth_failed", peer=peer, path=path)
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
-                self._send_json(200, _health_payload())
+                supplied_hashes = _extract_account_hashes(self)
+                if auth_role == "trusted_device" and auth_device and supplied_hashes:
+                    TRUST_STORE.update_device_accounts(
+                        auth_device["device_id"], account_hashes=supplied_hashes
+                    )
+                self._send_json(
+                    200,
+                    _health_payload(
+                        auth_role=auth_role,
+                        device=auth_device,
+                        supplied_hashes=supplied_hashes,
+                        pc_acct=pc_acct,
+                    ),
+                )
                 return
             if path == "/identity/challenge" and method == "GET":
                 # Proves this server holds TOKEN without the client ever sending it:
@@ -3146,10 +3320,60 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if path == "/pair/exchange" and method == "POST":
                 self._handle_pair_exchange(peer)
                 return
-            if not _authorized(self, query):
+            if path == "/pair/info" and method == "GET":
+                self._send_json(200, _pair_info_payload())
+                return
+            if path == "/pair/upgrade" and method == "POST":
+                self._handle_pair_upgrade(peer)
+                return
+            if path == "/pair/revoke" and method == "POST":
+                self._handle_pair_revoke(peer, query)
+                return
+            auth_role, auth_device, pc_acct = _authorize_request(self, query, peer)
+            self._auth_role = auth_role
+            self._auth_device = auth_device
+            self._supplied_token = _extract_supplied_token(self, query)
+            if auth_role in ("trust_required", "trust_expired"):
+                payload = _pair_info_payload(pc_acct)
+                payload.update({"ok": False, "error": auth_role})
+                self._send_json(401, payload)
+                return
+            if auth_role == "unauthorized":
                 audit("auth_failed", peer=peer, path=path)
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return
+            if auth_role == "trusted_device" and auth_device is not None:
+                supplied_hashes = _extract_account_hashes(self)
+                if supplied_hashes:
+                    TRUST_STORE.update_device_accounts(
+                        auth_device["device_id"], account_hashes=supplied_hashes
+                    )
+                eff_hashes = supplied_hashes or set(
+                    auth_device.get("account_hashes") or []
+                )
+                if (
+                    not pc_acct.get("ag_running")
+                    or not pc_acct.get("signed_in")
+                    or not pc_acct.get("email_hash")
+                    or pc_acct["email_hash"] not in eff_hashes
+                ):
+                    audit(
+                        "account_mismatch_blocked",
+                        peer=peer,
+                        path=path,
+                        device_id=auth_device.get("device_id"),
+                    )
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "account_mismatch",
+                            "ag_running": bool(pc_acct.get("ag_running")),
+                            "signed_in": bool(pc_acct.get("signed_in")),
+                            "active_account_hint": str(pc_acct.get("email_hint") or ""),
+                        },
+                    )
+                    return
 
             if path == "/bridge/reconnect" and method == "POST":
                 try:
@@ -3511,6 +3735,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             token_suffix=result.get("token_suffix"),
             device_id=(body.get("device_id") or "")[:64] or None,
         )
+        auth_dev = getattr(self, "_auth_device", None)
+        if auth_dev:
+            try:
+                TRUST_STORE.update_device_accounts(
+                    auth_dev["device_id"], fcm_token=token.strip()
+                )
+            except Exception:
+                pass
         response = {"ok": True}
         response.update(result)
         tunnel_url = ""
@@ -3556,8 +3788,124 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if (not isinstance(device_id, str) or not isinstance(device_name, str) or
                 len(device_id) > 128 or len(device_name) > 128):
             raise ApiError(400, "invalid_payload")
-        result = _pair_exchange(pair_code, device_id.strip(), device_name.strip(), peer)
+        trust_mode = str(body.get("trust_mode") or "permanent").strip().lower()
+        account_hashes = trust_store.parse_account_hashes(
+            body.get("account_hashes")
+        ) | _extract_account_hashes(self)
+        result = _pair_exchange(
+            pair_code,
+            device_id.strip(),
+            device_name.strip(),
+            peer,
+            trust_mode=trust_mode,
+            account_hashes=account_hashes,
+        )
         self._send_json(200, result)
+
+    def _handle_pair_upgrade(self, peer: str) -> None:
+        if not _pair_rate_allow(peer):
+            audit("pair_upgrade_rate_limited", peer=peer)
+            raise ApiError(429, "rate_limited")
+        supplied = _extract_supplied_token(self, {})
+        if (
+            not supplied
+            or not TOKEN
+            or not hmac.compare_digest(
+                supplied.encode("utf-8"), TOKEN.encode("utf-8")
+            )
+        ):
+            raise ApiError(401, "unauthorized")
+        body = self._read_json(4096)
+        device_id = body.get("device_id", "")
+        device_name = body.get("device_name", "")
+        if device_id is None:
+            device_id = ""
+        if device_name is None:
+            device_name = ""
+        if (
+            not isinstance(device_id, str)
+            or not isinstance(device_name, str)
+            or len(device_id) > 128
+            or len(device_name) > 128
+        ):
+            raise ApiError(400, "invalid_payload")
+        trust_mode = str(body.get("trust_mode") or "permanent").strip().lower()
+        pc_acct = trust_store.read_pc_active_account(force=True)
+        if not (
+            pc_acct.get("ag_running")
+            and pc_acct.get("signed_in")
+            and pc_acct.get("email_hash")
+        ):
+            raise ApiError(403, "pc_signed_out")
+        hashes = trust_store.parse_account_hashes(
+            body.get("account_hashes")
+        ) | _extract_account_hashes(self)
+        if pc_acct["email_hash"] not in hashes:
+            raise ApiError(403, "account_mismatch")
+        reg = TRUST_STORE.register_device(
+            device_id.strip(),
+            device_name.strip(),
+            trust_mode,
+            hashes,
+            ag_session_id=str(pc_acct.get("ag_session_id") or ""),
+        )
+        audit(
+            "pair_upgrade_ok",
+            peer=peer,
+            device_id=reg.get("device_id") or device_id.strip() or None,
+        )
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "token": reg["device_token"],
+                "device_token": reg["device_token"],
+                "token_id": reg["device_id"],
+                "pc_device_id": PC_DEVICE_ID,
+                "computer_name": PC_COMPUTER_NAME,
+                "hostname": socket.gethostname(),
+                "fingerprint": _pc_fingerprint(),
+                "trust_mode": reg["trust_mode"],
+                "trusted_at": reg["trusted_at"],
+                "grace_seconds": reg["grace_seconds"],
+                "ag_running": True,
+                "signed_in": True,
+                "active_account_hash": pc_acct["email_hash"],
+                "active_account_hint": pc_acct["email_hint"],
+                "server_version": VERSION,
+            },
+        )
+
+    def _handle_pair_revoke(self, peer: str, query: dict) -> None:
+        auth_role, auth_device, _ = _authorize_request(self, query, peer)
+        revoked = None
+        if auth_role == "trusted_device" and auth_device:
+            revoked = TRUST_STORE.revoke_device(
+                device_id=auth_device["device_id"]
+            )
+        elif auth_role == "local_admin":
+            body = self._read_json(optional=True) or {}
+            device_id = str(body.get("device_id") or "").strip()
+            if not device_id:
+                raise ApiError(400, "missing_device_id")
+            revoked = TRUST_STORE.revoke_device(device_id=device_id)
+        else:
+            raise ApiError(401, "unauthorized")
+        fcm_tok = str((revoked or {}).get("fcm_token") or "").strip()
+        if fcm_tok:
+            try:
+                import fcm_push
+                unregister = getattr(fcm_push, "unregister_token", None)
+                if callable(unregister):
+                    unregister(fcm_tok)
+            except Exception:
+                pass
+        audit(
+            "pair_revoked",
+            peer=peer,
+            device_id=(revoked or {}).get("device_id"),
+        )
+        self._send_json(200, {"ok": True, "revoked": bool(revoked)})
 
     def _handle_notify(self, peer: str) -> None:
         body = self._read_json()
@@ -3951,6 +4299,20 @@ def main() -> int:
     _ACTIVE_SERVER = server
     if not loopback:
         _start_lan_discovery_responder(args.port, lan_auto_pair=bool(args.lan_auto_pair))
+
+    def _trust_sweep_loop() -> None:
+        while True:
+            try:
+                acct = trust_store.read_pc_active_account(force=True)
+                TRUST_STORE.sweep_expired(
+                    ag_running=bool(acct.get("ag_running")),
+                    current_ag_session_id=str(acct.get("ag_session_id") or ""),
+                )
+            except Exception:
+                pass
+            time.sleep(15.0)
+
+    threading.Thread(target=_trust_sweep_loop, name="trust-sweep", daemon=True).start()
     try:
         import conversation_watcher
         conversation_watcher.start_watcher(DATA_DIR)
@@ -4085,6 +4447,10 @@ def _start_lan_discovery_responder(http_port: int, lan_auto_pair: bool = False) 
                     "relay_url": relay_url,
                     "host": hostname,
                     "version": VERSION,
+                    "pc_device_id": PC_DEVICE_ID,
+                    "computer_name": PC_COMPUTER_NAME,
+                    "fingerprint": _pc_fingerprint(),
+                    "pair_window_open": _lan_pair_window_open(),
                 }
                 # Security: never hand out pair codes to anyone who asks. A code is only
                 # included while the user has explicitly opened a pairing window on this PC
@@ -4123,6 +4489,10 @@ def _start_lan_discovery_responder(http_port: int, lan_auto_pair: bool = False) 
                     "relay_url": relay_url,
                     "host": hostname,
                     "version": VERSION,
+                    "pc_device_id": PC_DEVICE_ID,
+                    "computer_name": PC_COMPUTER_NAME,
+                    "fingerprint": _pc_fingerprint(),
+                    "pair_window_open": _lan_pair_window_open(),
                 }
                 if lan_auto_pair and TOKEN and _lan_pair_window_open():
                     pair_info = _create_pair_state()

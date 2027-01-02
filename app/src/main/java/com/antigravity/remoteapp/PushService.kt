@@ -55,7 +55,21 @@ class PushService : FirebaseMessagingService() {
             )
             return
         }
+        if (eventType == EVENT_ACCOUNT_CHANGED) {
+            // Silent: dual-gate health check + wake matched PC account, then refresh; never notify.
+            BridgeAutoDiscovery.discoverAndPairIfNeeded(applicationContext, force = false)
+            ConnectionSupervisor.silentRefresh()
+            return
+        }
         warmConnectionForPush(message)
+        val isStateEvent = eventType == EVENT_TASK_START || eventType == "done" || eventType == "choice" || eventType == "task_done"
+        if (isStateEvent) {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                ConnectionSupervisor.start(applicationContext)
+                ConnectionSupervisor.silentRefresh()
+            }
+        }
+        if (eventType == EVENT_TASK_START) return // silent: refresh only, no notification
         val shown = AlertNotificationManager.showAlert(
             applicationContext,
             title,
@@ -156,6 +170,8 @@ class PushService : FirebaseMessagingService() {
     companion object {
         private const val TAG = "PushService"
         const val EVENT_BRIDGE_URL_UPDATE = "bridge_url_update"
+        const val EVENT_TASK_START = "task_start"
+        const val EVENT_ACCOUNT_CHANGED = "account_changed"
         const val ACTION_BRIDGE_URL_UPDATED = "com.antigravity.remoteapp.ACTION_BRIDGE_URL_UPDATED"
         const val EXTRA_BRIDGE_URL = "bridge_url"
 

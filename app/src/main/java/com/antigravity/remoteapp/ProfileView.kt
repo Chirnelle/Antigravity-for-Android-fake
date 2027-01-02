@@ -410,6 +410,7 @@ class ProfileView(context: Context) : LinearLayout(context) {
         val slots = AccountRegistry.list(context).filter { it.isSignedIn() }
         val activeId = AccountRegistry.activeAccountId(context)
         val hotIds = WebViewHolder.activeHotIds()
+        val pcIds = WebViewHolder.getPcLoggedInAccountIds()
         val card = accountCard ?: LinearLayout(context).apply {
             orientation = VERTICAL
             layoutParams = LayoutParams(
@@ -420,9 +421,20 @@ class ProfileView(context: Context) : LinearLayout(context) {
         }
         card.removeAllViews()
         card.background = shellRoundedBg(palette.surfaceAlt, context.shellDp(24).toFloat())
+        val rowsHost: LinearLayout = if (slots.size > 4) {
+            val list = LinearLayout(context).apply { orientation = VERTICAL }
+            val scroller = ScrollView(context).apply {
+                layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.shellDp(290))
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                isFillViewport = true
+                addView(list, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            card.addView(scroller)
+            list
+        } else card
         for ((index, slot) in slots.withIndex()) {
             if (index > 0) {
-                card.addView(View(context).apply {
+                rowsHost.addView(View(context).apply {
                     setBackgroundColor(palette.divider)
                     layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.shellDp(1).coerceAtLeast(1)).apply {
                         marginStart = context.shellDp(64); marginEnd = context.shellDp(16)
@@ -534,6 +546,19 @@ class ProfileView(context: Context) : LinearLayout(context) {
                     }
                 })
             }
+            if (slot.id in pcIds) {
+                titleRow.addView(TextView(context).apply {
+                    text = "PC"
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10f)
+                    typeface = ShellFonts.medium(context)
+                    setTextColor(0xFF1E8E3E.toInt())
+                    background = shellRoundedBg(palette.surface, context.shellDp(8).toFloat())
+                    setPadding(context.shellDp(6), context.shellDp(1), context.shellDp(6), context.shellDp(1))
+                    layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = context.shellDp(6)
+                    }
+                })
+            }
             labels.addView(titleRow)
             labels.addView(TextView(context).apply {
                 text = slot.email.ifBlank { if (isActive) "Active profile" else "Tap to switch" }
@@ -553,7 +578,7 @@ class ProfileView(context: Context) : LinearLayout(context) {
                     setPadding(context.shellDp(8), 0, 0, 0)
                 })
             }
-            card.addView(row)
+            rowsHost.addView(row)
         }
         if (slots.isNotEmpty()) {
             card.addView(View(context).apply {
@@ -564,6 +589,8 @@ class ProfileView(context: Context) : LinearLayout(context) {
             })
         }
         (addAccountRow.parent as? ViewGroup)?.removeView(addAccountRow)
+        val atLimit = slots.size >= AccountRegistry.MAX_ACCOUNTS
+        addAccountRow.alpha = if (atLimit) 0.5f else 1f
         card.addView(addAccountRow)
         if (card.parent !== rowsContainer) {
             val upgradeCard = upgradeRow.parent

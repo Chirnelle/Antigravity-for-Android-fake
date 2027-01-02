@@ -7,6 +7,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.CompoundButton
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.Switch
 
 /** Native Connection subpage opened from Settings; deliberately contains only the six core entries. */
@@ -21,6 +22,9 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
     var onToggleTunCompat: ((Boolean) -> Unit)? = null
     var onConfigureTunPort: (() -> Unit)? = null
     var onKeepAlivePermissions: (() -> Unit)? = null
+    var onTrustedComputerClick: ((TrustedComputer) -> Unit)? = null
+    var onPendingCandidateClick: ((TrustCandidate) -> Unit)? = null
+    var onScanNewComputer: (() -> Unit)? = null
 
     private val clearCacheRow = ShellRowView(context, palette, R.drawable.ic_refresh, context.getString(R.string.connection_clear_cache), context.getString(R.string.connection_clear_cache_desc))
     private val bridgeRow = ShellRowView(context, palette, R.drawable.ic_link, context.getString(R.string.connection_bridge), context.getString(R.string.connection_bridge_desc))
@@ -33,6 +37,7 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
     private val lightweightSwitch = Switch(context)
     private val tunCompatSwitch = Switch(context)
     private var suppressToggle = false
+    private val trustedCard: LinearLayout = addCardSection("Trusted computers")
 
     init {
         lightweightSwitch.apply {
@@ -106,6 +111,56 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
         permissionsRow.updateSummary("$batteryText · $notifyText")
     }
 
+    fun refreshTrustedComputers(computers: List<TrustedComputer>, pending: TrustCandidate? = null) {
+        trustedCard.removeAllViews()
+        if (pending != null) {
+            val pendingRow = ShellRowView(
+                context,
+                palette,
+                R.drawable.ic_monitor,
+                "New computer: ${pending.displayName()}",
+                "Tap to review & trust (${pending.fingerprint.ifBlank { pending.url }})"
+            )
+            pendingRow.setOnClickListener { onPendingCandidateClick?.invoke(pending) }
+            trustedCard.addView(pendingRow)
+            if (computers.isNotEmpty()) addCardDivider(trustedCard)
+        }
+        if (computers.isEmpty() && pending == null) {
+            val emptyRow = ShellRowView(
+                context,
+                palette,
+                R.drawable.ic_monitor,
+                "No trusted computers",
+                "Scan the PC pairing QR code to trust a computer"
+            )
+            emptyRow.setOnClickListener { onScanNewComputer?.invoke() }
+            trustedCard.addView(emptyRow)
+            return
+        }
+        computers.forEachIndexed { index, comp ->
+            if (index > 0) addCardDivider(trustedCard)
+            val trustBadge = if (comp.trustMode == TrustMode.TEMPORARY) "Temporary (3h + close)" else "Permanent"
+            val statusText = when (comp.status) {
+                ComputerStatus.CONNECTED ->
+                    "Connected · ${comp.lastMatchedEmail.substringBefore('@').ifBlank { comp.lastMatchedEmailHint }} · ${TrustedComputerStore.endpointTypeLabel(comp)}"
+                ComputerStatus.PAUSED_ACCOUNT_MISMATCH ->
+                    "Paused · Account mismatch (${comp.lastMatchedEmailHint.ifBlank { "other account" }})"
+                ComputerStatus.PAUSED_PC_SIGNED_OUT -> "Paused · PC signed out or closed"
+                ComputerStatus.TRUST_EXPIRED -> "Expired · Re-trust required"
+                ComputerStatus.OFFLINE -> "Offline · ${TrustedComputerStore.endpointTypeLabel(comp)}"
+            }
+            val row = ShellRowView(
+                context,
+                palette,
+                R.drawable.ic_monitor,
+                comp.displayName(),
+                "$statusText · $trustBadge"
+            )
+            row.setOnClickListener { onTrustedComputerClick?.invoke(comp) }
+            trustedCard.addView(row)
+        }
+    }
+
     override fun applyPalette() {
         super.applyPalette()
         val list = ArrayList<ShellRowView>()
@@ -120,5 +175,6 @@ class ConnectionSettingsView(context: Context) : ShellSubPageView(context, R.str
         lightweightSwitch.trackTintList = trackStates
         tunCompatSwitch.thumbTintList = states
         tunCompatSwitch.trackTintList = trackStates
+        refreshTrustedComputers(TrustedComputerStore.list(context), BridgeTrustManager.lastPendingCandidate)
     }
 }

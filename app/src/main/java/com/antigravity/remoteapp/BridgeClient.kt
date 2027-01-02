@@ -54,6 +54,8 @@ object BridgeClient {
 
     fun isConfigured(context: Context): Boolean {
         return try {
+            // Never treat an untrusted legacy token as configured.
+            if (BridgeTrustManager.activeTrustedEndpoint(context) == null) return false
             normalizeBaseUrl(activeBridgeBaseUrl(context), AppPrefs.isAllowPrivateHttp(context))
             AppPrefs.bridgeToken(context).isNotEmpty()
         } catch (e: Exception) {
@@ -182,7 +184,7 @@ object BridgeClient {
             executor.execute {
                 val result = try {
                     val query = mapOf("conversationId" to id, "modelName" to model)
-                    val obj = requestJson(base, token, "GET", "/context", query, null, READ_TIMEOUT_MS)
+                    val obj = requestJson(base, token, "GET", "/context", query, null, READ_TIMEOUT_MS, context = app)
                     val returnedId = obj.optString("conversationId", "").trim()
                     if (returnedId.isNotEmpty() && returnedId != id) {
                         throw BridgeException("invalid_response", "conversation mismatch")
@@ -441,7 +443,8 @@ object BridgeClient {
                 query = emptyMap(),
                 body = JSONObject(),
                 readTimeoutMs = 1500,
-                connectTimeoutMs = 1500
+                connectTimeoutMs = 1500,
+                context = context
             )
             true
         } catch (_: Exception) {
@@ -505,7 +508,7 @@ object BridgeClient {
         try {
             executor.execute {
                 val result = try {
-                    val obj = requestJson(base, token, "GET", path, emptyMap(), null, READ_TIMEOUT_MS)
+                    val obj = requestJson(base, token, "GET", path, emptyMap(), null, READ_TIMEOUT_MS, context = app)
                     obj.put("ok", true)
                     val out = obj.toString()
                     if (ttlMs > 0L) {
@@ -616,6 +619,8 @@ object BridgeClient {
             useCaches = false
             setRequestProperty("Accept", "*/*")
             setRequestProperty("X-Bridge-Token", token)
+            val acctHashes = BridgeTrustManager.accountHashesHeader(app)
+            if (acctHashes.isNotEmpty()) setRequestProperty("X-Account-Hashes", acctHashes)
         }
         try {
             val code = conn.responseCode
@@ -631,6 +636,9 @@ object BridgeClient {
                     ""
                 }
                 val detail = "HTTP $code $serverMsg".trim()
+                if (code == 401 || code == 403) {
+                    BridgeTrustManager.onAuthOrAccountBlocked(app, code, serverMsg)
+                }
                 throw when (code) {
                     401, 403 -> BridgeException("unauthorized", detail)
                     404, 405 -> BridgeException("unsupported", detail)
@@ -742,6 +750,8 @@ object BridgeClient {
             useCaches = false
             setRequestProperty("Accept", "text/event-stream")
             setRequestProperty("X-Bridge-Token", token)
+            val acctHashes = BridgeTrustManager.accountHashesHeader(app)
+            if (acctHashes.isNotEmpty()) setRequestProperty("X-Account-Hashes", acctHashes)
         }
         val closed = AtomicBoolean(false)
         val thread = Thread({
@@ -751,6 +761,9 @@ object BridgeClient {
                     val stream = conn.errorStream
                     val text = try { readLimited(stream, 4096) } catch (e: Exception) { "" }
                     val serverMsg = try { JSONObject(text).optString("error", "") } catch (e: Exception) { "" }
+                    if (code == 401 || code == 403) {
+                        BridgeTrustManager.onAuthOrAccountBlocked(app, code, serverMsg)
+                    }
                     val ex = when (code) {
                         401, 403 -> BridgeException("unauthorized", "HTTP $code")
                         404, 405 -> BridgeException("unsupported", "HTTP $code $serverMsg".trim())
@@ -818,7 +831,7 @@ object BridgeClient {
         var last: BridgeException? = null
         for (i in 0 until attempts) {
             try {
-                val result = requestJson(base, token, method, path, query, body, readTimeoutMs)
+                val result = requestJson(base, token, method, path, query, body, readTimeoutMs, context = app)
                 consecutiveOffline.set(0)
                 return result
             } catch (e: BridgeException) {
@@ -841,7 +854,7 @@ object BridgeClient {
             .filter { it.isNotBlank() && !it.equals(base, ignoreCase = true) }
         for (altBase in alternates) {
             try {
-                val result = requestJson(altBase, token, method, path, query, body, readTimeoutMs)
+                val result = requestJson(altBase, token, method, path, query, body, readTimeoutMs, context = app)
                 AppPrefs.saveBridgeUrl(app, altBase)
                 consecutiveOffline.set(0)
                 Log.i("AG_CONN", "BridgeClient instant failover succeeded: $base -> $altBase")
@@ -886,7 +899,10 @@ object BridgeClient {
     }
 
     private fun requireToken(context: Context): String {
-        val token = AppPrefs.bridgeToken(context)
+        // Fail fast instead of leaking requests to an untrusted PC.
+        val activeEp = BridgeTrustManager.activeTrustedEndpoint(context)
+            ?: throw BridgeException("not_trusted", "no trusted PC endpoint")
+        val token = activeEp.second.ifBlank { AppPrefs.bridgeToken(context) }
         if (token.isEmpty()) throw BridgeException("not_configured", "missing token")
         return token
     }
@@ -899,9 +915,11 @@ object BridgeClient {
         query: Map<String, String>,
         body: JSONObject?,
         readTimeoutMs: Int,
-        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        context: Context? = null
     ): JSONObject {
         assertCleartextHostAllowed(base)
+        val acctHashes = context?.let { BridgeTrustManager.accountHashesHeader(it) }.orEmpty()
         val urlString = buildUrl(base, path, query)
         val conn = LocalSmartDnsProxy.openSmartHttpConnection(urlString).apply {
             connectTimeout = connectTimeoutMs
@@ -911,6 +929,7 @@ object BridgeClient {
             useCaches = false
             setRequestProperty("Accept", "application/json")
             if (token.isNotEmpty()) setRequestProperty("X-Bridge-Token", token)
+            if (acctHashes.isNotEmpty()) setRequestProperty("X-Account-Hashes", acctHashes)
         }
         try {
             if (body != null) {
@@ -930,7 +949,12 @@ object BridgeClient {
                     ""
                 }
                 when (code) {
-                    401, 403 -> throw BridgeException("unauthorized", "HTTP $code $serverMsg".trim())
+                    401, 403 -> {
+                        if (context != null) {
+                            BridgeTrustManager.onAuthOrAccountBlocked(context, code, serverMsg)
+                        }
+                        throw BridgeException("unauthorized", "HTTP $code $serverMsg".trim())
+                    }
                     404, 405 -> throw BridgeException("unsupported", "HTTP $code $serverMsg".trim())
                     410 -> throw BridgeException("expired", "HTTP 410 $serverMsg".trim())
                     429 -> throw BridgeException("busy", "HTTP 429 $serverMsg".trim())

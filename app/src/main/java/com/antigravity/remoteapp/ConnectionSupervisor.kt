@@ -189,6 +189,26 @@ object ConnectionSupervisor {
         }
     }
 
+    /**
+     * Silent refresh of the conversation list/statuses (and the open conversation, which is driven by
+     * the same official page). Never reloads the page or touches scroll/navigation state; it only nudges
+     * the official page's streams and forces a sidebar re-sync. Repeated a few times to catch the state flip.
+     */
+    fun silentRefresh() {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val js = "(function(){try{if(typeof window.__agForceReconnect==='function')window.__agForceReconnect();}catch(e){}" +
+            "try{if(typeof window.__agShellSyncConversations==='function')window.__agShellSyncConversations(true);}catch(e){}})();"
+        for (delay in longArrayOf(0L, 1_500L, 5_000L, 12_000L)) {
+            main.postDelayed({
+                try {
+                    WebViewHolder.get()?.evaluateJavascript(js, null)
+                } catch (e: Exception) {
+                    Log.d(TAG, "silent refresh skipped: ${e.javaClass.simpleName}")
+                }
+            }, delay)
+        }
+    }
+
     private fun notifyListeners(online: Boolean) {
         for (l in listeners) {
             try {

@@ -26,13 +26,35 @@ object ShellCache {
      * tagging shared-computer items with `sourceAccountId` / `sourceAccountLabel`.
      */
     fun conversationsJsonMerged(context: Context, accountId: String = AccountRegistry.activeAccountId(context)): String {
+        val merged = conversationsJsonMergedInner(context, accountId)
+        // Every row (including Remote) carries the owning account's first name.
+        return try {
+            val slot = AccountRegistry.list(context).firstOrNull { it.id == accountId } ?: AccountRegistry.activeSlot(context)
+            val label = slot.firstName()
+            if (label.isBlank()) return merged
+            val arr = itemsOf(merged)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("sourceAccountLabel", "").isBlank()) o.put("sourceAccountLabel", label)
+            }
+            arr.toString()
+        } catch (_: Exception) {
+            merged
+        }
+    }
+
+    private fun conversationsJsonMergedInner(context: Context, accountId: String): String {
         val activeRaw = conversationsJson(context, accountId)
+        try {
+            ConversationDeviceParser.learnFromArray(context, itemsOf(activeRaw))
+            for (sl in AccountRegistry.list(context)) ConversationDeviceParser.learnFromArray(context, itemsOf(conversationsJson(context, sl.id)))
+        } catch (_: Exception) {}
         val slots = AccountRegistry.list(context)
         if (slots.size <= 1) return activeRaw
         return try {
             val activeArr = itemsOf(activeRaw)
             val activeSlot = slots.firstOrNull { it.id == accountId } ?: AccountRegistry.activeSlot(context)
-            val activeLabel = activeSlot.shortBadge().ifBlank { activeSlot.displayName() }
+            val activeLabel = activeSlot.firstName()
 
             // Collect non-Remote PC device keys present in the active account
             val activeDevices = HashSet<String>()
@@ -80,7 +102,7 @@ object ShellCache {
             }
 
             for ((slot, arr) in otherAccountsItems) {
-                val otherLabel = slot.shortBadge().ifBlank { slot.displayName() }
+                val otherLabel = slot.firstName()
                 for (i in 0 until arr.length()) {
                     val src = arr.optJSONObject(i) ?: continue
                     val dk = extractDeviceKey(src).lowercase()
@@ -88,8 +110,15 @@ object ShellCache {
                     val k = rowKey(src)
                     if (k.isEmpty()) continue
                     val existing = mergedByKey[k]
-                    val incomingUpdated = src.optLong("updatedAt", 0L)
-                    if (existing == null || incomingUpdated > existing.optLong("updatedAt", 0L)) {
+                    val incomingUpdated = ConversationDeviceParser.sanitizeUpdatedAt(
+                        src.optLong("updatedAt", 0L),
+                        src.optString("timeText", "")
+                    )
+                    val existingUpdated = if (existing == null) -1L else ConversationDeviceParser.sanitizeUpdatedAt(
+                        existing.optLong("updatedAt", 0L),
+                        existing.optString("timeText", "")
+                    )
+                    if (existing == null || incomingUpdated > existingUpdated) {
                         val copy = JSONObject(src.toString())
                         copy.put("sourceAccountId", slot.id)
                         copy.put("sourceAccountLabel", otherLabel)
@@ -116,7 +145,8 @@ object ShellCache {
         return ConversationDeviceParser.extractDevice(
             explicit,
             o.optString("preview", ""),
-            o.optString("url", "")
+            o.optString("url", ""),
+            o.optString("id", "")
         ).deviceKey
     }
 

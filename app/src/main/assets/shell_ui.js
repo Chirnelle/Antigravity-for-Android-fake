@@ -17,7 +17,7 @@
 
     var LOGO_DATA_URI = 'data:image/png;base64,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';
     var VALID_MODES = { plain: 1, newchat: 1, conversation: 1, settings: 1, automations: 1, plugins: 1 };
-    var TIME_TOKEN_RE = /^(?:now|just now|yesterday|\d+\s*(?:s|m|h|d|w|mo|y|sec|min|hr|day|wk)s?(?:\s*ago)?)$/i;
+    var TIME_TOKEN_RE = /^(?:now|just now|yesterday|<\s*1\s*(?:m|min|minute)s?(?:\s*ago)?|\d+\s*(?:mo|months?|mins?|minutes?|secs?|seconds?|hrs?|hours?|days?|wks?|weeks?|yrs?|years?|s|m|h|d|w|y)(?:\s*ago)?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2})$/i;
     var JUNK_TITLE_RE = /^(?:load(?:ing)? older messages\.{0,3}|loading\.{0,3}|conversation log|automations?|plugins?|remote control|settings?|all computers|all conversations|pinned(?: conversations)?|idle|new chat|show \d+ more)$/i;
 
     var currentMode = (typeof window.__agShellMode === 'string' && VALID_MODES[window.__agShellMode]) ? window.__agShellMode : 'newchat';
@@ -1210,7 +1210,28 @@
       return '';
     }
 
-    function parseRowText(row) {
+    function resolveInstanceNameById(instanceId) {
+      if (!instanceId) return '';
+      try {
+        var list = window.__agInstanceList;
+        if (!Array.isArray(list)) return '';
+        var low = String(instanceId).toLowerCase();
+        var base = low.replace(/-v\d+$/, '');
+        for (var i = 0; i < list.length; i++) {
+          var inst = list[i];
+          if (!inst || !inst.id) continue;
+          var iid = String(inst.id).toLowerCase();
+          var ibase = iid.replace(/-v\d+$/, '');
+          if (iid === low || ibase === base) {
+            var nm = normText(inst.name);
+            if (nm) return nm.slice(0, 80);
+          }
+        }
+      } catch (e) {}
+      return '';
+    }
+
+    function parseRowText(row, rowId, rowHref) {
       var raw = '';
       try { raw = row.innerText || ''; } catch (e) {}
       var lines = String(raw).split(/\r?\n/).map(normText).filter(Boolean);
@@ -1240,14 +1261,29 @@
       }
       var title = kept.length ? kept[0] : '';
       var preview = kept.length > 1 ? kept[1] : '';
-      if (!preview) {
-        var sub = normText(row.getAttribute && row.getAttribute('data-subtext'));
-        if (sub) preview = sub;
+      var sub = normText(row.getAttribute && row.getAttribute('data-subtext'));
+      if (!preview && sub) preview = sub;
+      var rcMatch = /^rc~([^~]+)~/.exec(rowId || '') || /\/c\/rc~([^~\/]+)~/.exec(rowHref || '');
+      var device = '';
+      if (rcMatch) {
+        // PC conversation: resolve the authoritative official computer name from ListInstances first,
+        // then from data-subtext (e.g. "workspace / desktop-xxxx-..." or "desktop-xxxx-..."), then preview.
+        device = resolveInstanceNameById(rcMatch[1]);
+        if (!device && sub) {
+          var slashParts = sub.split(/\s*\/\s*/);
+          var tail = normText(slashParts[slashParts.length - 1]);
+          var dm = tail.match(/\b(desktop-[a-z0-9]+-[a-z0-9][a-z0-9-]*)\b/i) || sub.match(/\b(desktop-[a-z0-9]+-[a-z0-9][a-z0-9-]*)\b/i);
+          if (dm) device = dm[1];
+          else if (slashParts.length > 1 && tail) device = tail;
+          else if (sub && !/\s/.test(sub) && /^desktop-/i.test(sub)) device = sub;
+        }
+        if (!device && preview) {
+          var pm = preview.match(/\b(desktop-[a-z0-9]+-[a-z0-9][a-z0-9-]*)\b/i);
+          if (pm) device = pm[1];
+        }
       }
-      if (!preview) {
-        preview = readActiveComputerName();
-      }
-      return { title: title.slice(0, 200), preview: preview.slice(0, 200), timeText: timeText.slice(0, 32) };
+      // Never stamp readActiveComputerName() onto cloud Remote rows (no rc~ prefix)!
+      return { title: title.slice(0, 200), preview: preview.slice(0, 200), device: device.slice(0, 80), timeText: timeText.slice(0, 32) };
     }
 
     var expandedMoreOnce = false;
@@ -1514,19 +1550,30 @@
       if (!timeText) return 0;
       var tt = String(timeText).trim().toLowerCase();
       var nowMs = Date.now();
-      if (tt === 'now' || tt === 'just now' || tt === '刚刚') return nowMs;
-      var tm = tt.match(/^(\d+)\s*(s|sec|m|min|h|hr|d|w|mo|y)/);
-      if (!tm) return 0;
-      var n = parseInt(tm[1], 10) || 0;
-      var u = tm[2];
-      var mult = u === 's' || u === 'sec' ? 1000
-        : u === 'm' || u === 'min' ? 60000
-        : u === 'h' || u === 'hr' ? 3600000
-        : u === 'd' ? 86400000
-        : u === 'w' ? 604800000
-        : u === 'mo' ? 2592000000
-        : 31536000000;
-      return Math.max(1, nowMs - n * mult);
+      if (tt === 'now' || tt === 'just now' || tt === '刚刚' || /^<\s*1\s*(?:m|min|minute)s?(?:\s*ago)?$/.test(tt)) return nowMs;
+      if (tt === 'yesterday') return Math.max(1, nowMs - 86400000);
+      var tm = tt.match(/^(\d+)\s*(mo|months?|mins?|minutes?|secs?|seconds?|hrs?|hours?|days?|wks?|weeks?|yrs?|years?|s|m|h|d|w|y)\b/);
+      if (tm) {
+        var n = parseInt(tm[1], 10) || 0;
+        var u = tm[2];
+        var mult = (u === 's' || u.indexOf('sec') === 0) ? 1000
+          : (u === 'mo' || u.indexOf('month') === 0) ? 2592000000
+          : (u === 'm' || u.indexOf('min') === 0) ? 60000
+          : (u === 'h' || u.indexOf('hr') === 0 || u.indexOf('hour') === 0) ? 3600000
+          : (u === 'd' || u.indexOf('day') === 0) ? 86400000
+          : (u === 'w' || u.indexOf('wk') === 0 || u.indexOf('week') === 0) ? 604800000
+          : 31536000000;
+        return Math.max(1, nowMs - n * mult);
+      }
+      var dm = tt.match(/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+(\d{1,2})$/);
+      if (dm) {
+        var months = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+        var nowDate = new Date(nowMs);
+        var dt = new Date(nowDate.getFullYear(), months[dm[1]], parseInt(dm[2], 10) || 1, 12, 0, 0);
+        if (dt.getTime() > nowMs + 2 * 86400000) dt.setFullYear(nowDate.getFullYear() - 1);
+        return Math.max(1, dt.getTime());
+      }
+      return 0;
     }
 
     function detectRowPinned(row) {
@@ -1578,7 +1625,7 @@
         }
         if (!id || seen[id]) continue;
         seen[id] = 1;
-        var parsed = parseRowText(row);
+        var parsed = parseRowText(row, id, href);
         if (!parsed.title || JUNK_TITLE_RE.test(parsed.title)) continue;
         var pinned = detectRowPinned(row);
         var unread = detectRowUnread(row);
@@ -1592,6 +1639,7 @@
           id: id,
           title: parsed.title,
           preview: parsed.preview,
+          device: parsed.device,
           url: url,
           pinned: pinned,
           unread: unread,
@@ -1610,7 +1658,7 @@
           var lid = lm ? lm[1] : '';
           if (!lid || seen[lid]) continue;
           seen[lid] = 1;
-          var lp = parseRowText(el);
+          var lp = parseRowText(el, lid, lh);
           if (!lp.title || JUNK_TITLE_RE.test(lp.title)) continue;
           var lurl = '';
           try { lurl = new URL(lh, location.href).href; } catch (e) { lurl = lh; }
@@ -1618,7 +1666,7 @@
           var lRunning = detectRowRunning(el);
           var lUnread = detectRowUnread(el);
           var lUpdatedAt = parseApproxUpdatedAt(lp.timeText, lRunning);
-          items.push({ id: lid, title: lp.title, preview: lp.preview, url: lurl, pinned: lPinned, unread: lUnread, running: lRunning, updatedAt: lUpdatedAt, timeText: lp.timeText });
+          items.push({ id: lid, title: lp.title, preview: lp.preview, device: lp.device, url: lurl, pinned: lPinned, unread: lUnread, running: lRunning, updatedAt: lUpdatedAt, timeText: lp.timeText });
         }
       }
       trackConversationListNotifications(items);
@@ -1628,6 +1676,15 @@
         var it = items[k];
         if (it.pinned) { livePinnedIds[it.id] = 1; hasLivePinned = true; }
         if (!mergedById[it.id]) mergedOrder.push(it.id);
+        var prev = mergedById[it.id];
+        if (!it.updatedAt && prev) {
+          if (prev.running && !it.running) {
+            it.updatedAt = Date.now();
+          } else if (prev.updatedAt > 0) {
+            it.updatedAt = prev.updatedAt;
+            if (!it.timeText && prev.timeText) it.timeText = prev.timeText;
+          }
+        }
         mergedById[it.id] = it;
       }
       // Sync authoritative PC pinned set: clear stale pinned flags on items unpinned on PC.

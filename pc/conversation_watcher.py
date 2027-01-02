@@ -68,6 +68,59 @@ def _extract_event_from_tail(transcript_path: Path) -> tuple[str, str]:
     return event_type, snippet
 
 
+def _current_email_hash() -> str:
+    """Active Antigravity account hash on this PC, or "" when closed/signed out/unknown."""
+    try:
+        import trust_store
+        acct = trust_store.read_pc_active_account()
+    except Exception:
+        return ""
+    if not acct.get("ag_running") or not acct.get("signed_in"):
+        return ""
+    return str(acct.get("email_hash") or "")
+
+
+def _allowed_fcm_tokens() -> list[tuple[str, dict]]:
+    """FCM tokens trusted for the currently signed-in PC account.
+
+    Returns [] whenever Antigravity PC is closed or signed out: we must NEVER
+    push while there is no active, authenticated account on this machine.
+    """
+    try:
+        import fcm_push
+        import trust_store
+    except Exception:
+        return []
+    try:
+        acct = trust_store.read_pc_active_account()
+    except Exception:
+        return []
+    if not acct.get("ag_running") or not acct.get("signed_in") or not acct.get("email_hash"):
+        return []
+    email_hash = str(acct.get("email_hash") or "")
+    session_id = str(acct.get("ag_session_id") or "")
+    try:
+        store = trust_store.TrustedDeviceStore(
+            Path(__file__).resolve().parent / "trusted-devices.json"
+        )
+    except Exception:
+        return []
+    allowed: list[tuple[str, dict]] = []
+    for tok in fcm_push.registered_tokens():
+        try:
+            ok = store.is_fcm_token_allowed(
+                tok,
+                email_hash,
+                ag_running=True,
+                current_ag_session_id=session_id,
+            )
+        except Exception:
+            ok = False
+        if ok:
+            allowed.append((tok, {"email_hash": email_hash, "ag_session_id": session_id}))
+    return allowed
+
+
 def _push_event(cid: str, event_type: str, snippet: str) -> None:
     title = "Antigravity needs your input" if event_type == "choice" else "Antigravity finished task"
     body = snippet or (
@@ -78,17 +131,77 @@ def _push_event(cid: str, event_type: str, snippet: str) -> None:
     deep_link = f"https://antigravity.google.com/c/{cid}"
     try:
         import fcm_push
-        fcm_push.push(
-            title=title,
-            body=body,
-            using_pc=False,
-            deep_link=deep_link,
-            session_id=cid,
-            event_type=event_type,
-        )
     except Exception:
-        # Silently ignore when FCM service account / device token is not configured yet.
-        pass
+        return
+    tokens = _allowed_fcm_tokens()
+    if not tokens:
+        return
+    for tok, _meta in tokens:
+        try:
+            fcm_push.push(
+                title=title,
+                body=body,
+                using_pc=False,
+                deep_link=deep_link,
+                session_id=cid,
+                event_type=event_type,
+                device_token=tok,
+            )
+        except Exception:
+            # Silently ignore per-device failures (bad token, FCM not configured).
+            continue
+
+
+def _push_start(cid: str) -> None:
+    """Silent data-only FCM message: the app refreshes list/status in the background, no notification."""
+    try:
+        import fcm_push
+    except Exception:
+        return
+    tokens = _allowed_fcm_tokens()
+    if not tokens:
+        return
+    for tok, _meta in tokens:
+        try:
+            fcm_push.push(
+                title="",
+                body="",
+                using_pc=True,
+                deep_link="",
+                session_id=cid,
+                event_type="task_start",
+                device_token=tok,
+            )
+        except Exception:
+            continue
+
+
+def _push_account_changed(email_hash: str) -> None:
+    """Silent data-only FCM message: the PC switched to a different signed-in account."""
+    value = str(email_hash or "").strip()
+    if not value:
+        return
+    try:
+        import fcm_push
+    except Exception:
+        return
+    tokens = _allowed_fcm_tokens()
+    if not tokens:
+        return
+    for tok, _meta in tokens:
+        try:
+            fcm_push.push(
+                title="",
+                body="",
+                using_pc=True,
+                deep_link="",
+                session_id="",
+                event_type="account_changed",
+                extra_data={"active_account_hash": value},
+                device_token=tok,
+            )
+        except Exception:
+            continue
 
 
 def _scan_transcripts(brain_dir: Path) -> dict[str, tuple[float, int, Path]]:
@@ -124,6 +237,9 @@ def _watch_loop(data_dir: Path) -> None:
         seen[cid] = (mtime, size)
         pushed_size[cid] = size
 
+    # Seed the active account so restarting the bridge never re-announces the current one.
+    last_email_hash = _current_email_hash()
+
     while not _stop_event.wait(POLL_SECONDS):
         now = time.time()
         current = _scan_transcripts(brain_dir)
@@ -131,6 +247,10 @@ def _watch_loop(data_dir: Path) -> None:
             prev = seen.get(cid)
             if prev is None or (mtime != prev[0] or size != prev[1]):
                 seen[cid] = (mtime, size)
+                if cid not in active:
+                    threading.Thread(
+                        target=_push_start, args=(cid,), name=f"fcm-start-{cid[:8]}", daemon=True
+                    ).start()
                 active[cid] = (mtime, size, now, tp)
                 continue
             act = active.get(cid)
@@ -148,6 +268,17 @@ def _watch_loop(data_dir: Path) -> None:
                         name=f"fcm-conv-{cid[:8]}",
                         daemon=True,
                     ).start()
+
+        # Announce account switches to allowed trusted devices (silent, data-only).
+        cur_email_hash = _current_email_hash()
+        if cur_email_hash and cur_email_hash != last_email_hash:
+            last_email_hash = cur_email_hash
+            threading.Thread(
+                target=_push_account_changed,
+                args=(cur_email_hash,),
+                name="fcm-account-changed",
+                daemon=True,
+            ).start()
 
 
 def start_watcher(data_dir: Path) -> bool:

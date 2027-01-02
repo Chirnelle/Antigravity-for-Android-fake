@@ -144,12 +144,29 @@ def register_token(
     }
 
 
-def latest_registered_token() -> str:
+def unregister_token(token: str) -> bool:
+    """Remove any registry entry matching `token.strip()`; True if one was removed."""
+    value = str(token or "").strip()
+    if not value:
+        return False
     devices = load_registry()
-    if not devices:
-        return ""
+    remaining = [d for d in devices if str(d.get("token") or "").strip() != value]
+    if len(remaining) == len(devices):
+        return False
+    save_registry(remaining)
+    return True
+
+
+def registered_tokens() -> list[str]:
+    """All registered FCM device tokens, most recently updated first."""
+    devices = load_registry()
     devices.sort(key=lambda item: int(item.get("updated_at") or 0), reverse=True)
-    return str(devices[0].get("token") or "")
+    return [str(d.get("token") or "") for d in devices if str(d.get("token") or "")]
+
+
+def latest_registered_token() -> str:
+    tokens = registered_tokens()
+    return tokens[0] if tokens else ""
 
 
 def token_suffix(token: str) -> str:

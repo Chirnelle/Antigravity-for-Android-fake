@@ -68,6 +68,8 @@ object BridgeAutoDiscovery {
         }
     }
 
+    internal fun markConnectedFromTrust(connected: Boolean) { updateConnected(connected) }
+
     /** Starts passive UDP 45877 beacon listener (PC proactive announce) + 30s health/failover loop. */
     fun startAutoReconnect(context: Context) {
         val app = context.applicationContext
@@ -137,27 +139,61 @@ object BridgeAutoDiscovery {
         val tunnelUrl = obj.optString("tunnel_url", "").trim().trimEnd('/')
         val relayUrl = obj.optString("relay_url", "").trim().trimEnd('/')
         val pairCode = obj.optString("pair_code", "").trim()
+        val pcDeviceId = obj.optString("pc_device_id", "").trim()
+        val compName = obj.optString("computer_name", "").trim()
+        val host = obj.optString("host", "").trim()
+        val fp = obj.optString("fingerprint", "").trim()
+        val pairWindowOpen = obj.optBoolean("pair_window_open", false)
         if (lanUrl.isNotEmpty()) AppPrefs.saveBridgeLanUrl(app, lanUrl)
         if (tunnelUrl.isNotEmpty()) AppPrefs.saveBridgeTunnelUrl(app, tunnelUrl)
         if (relayUrl.startsWith("https://", ignoreCase = true)) AppPrefs.saveBridgeRelayUrl(app, relayUrl)
 
-        val token = AppPrefs.bridgeToken(app)
-        if (lanUrl.isNotEmpty() && token.isNotEmpty() && isBridgeHealthy(lanUrl, token)) {
-            if (AppPrefs.bridgeUrl(app) != lanUrl) {
-                AppPrefs.saveBridgeUrl(app, lanUrl)
-                Log.i(TAG, "Proactive PC beacon switched Bridge to LAN $lanUrl")
-            }
-            updateConnected(true)
-            return
-        }
-        if (lanUrl.isNotEmpty() && pairCode.isNotEmpty()) {
-            val exchanged = exchangePairCode(app, lanUrl, pairCode)
-            if (exchanged.isNotEmpty()) {
-                AppPrefs.saveBridgeUrl(app, lanUrl)
-                AppPrefs.saveBridgeToken(app, exchanged)
-                Log.i(TAG, "Proactive PC beacon auto-paired at $lanUrl")
+        val trusted = if (pcDeviceId.isNotEmpty()) TrustedComputerStore.findById(app, pcDeviceId) else null
+        if (trusted != null) {
+            TrustedComputerStore.upsert(
+                app,
+                trusted.copy(
+                    computerName = compName.ifEmpty { trusted.computerName },
+                    hostname = host.ifEmpty { trusted.hostname },
+                    fingerprint = fp.ifEmpty { trusted.fingerprint },
+                    lanUrl = lanUrl.ifEmpty { trusted.lanUrl },
+                    tunnelUrl = tunnelUrl.ifEmpty { trusted.tunnelUrl },
+                    relayUrl = if (relayUrl.startsWith("https://", ignoreCase = true)) relayUrl else trusted.relayUrl,
+                    lastSeenAtMs = System.currentTimeMillis()
+                )
+            )
+            val tok = TrustedComputerStore.tokenFor(app, pcDeviceId)
+            if (trusted.status != ComputerStatus.TRUST_EXPIRED && lanUrl.isNotEmpty() &&
+                tok.isNotEmpty() && isBridgeHealthy(app, lanUrl, tok, pcDeviceId)) {
+                if (AppPrefs.bridgeUrl(app) != lanUrl) {
+                    AppPrefs.saveBridgeUrl(app, lanUrl)
+                    Log.i(TAG, "Proactive PC beacon switched Bridge to LAN $lanUrl")
+                }
                 updateConnected(true)
+                return
             }
+        }
+        val expiredKnown = trusted != null && (trusted.status == ComputerStatus.TRUST_EXPIRED || trusted.isTemporaryExpired())
+        val needsTrust = trusted == null || expiredKnown
+        if (needsTrust && lanUrl.isNotEmpty() && (expiredKnown || pairCode.isNotEmpty() || pairWindowOpen)) {
+            val reason = if (trusted != null) "trust_expired" else "new"
+            val cand = BridgeTrustManager.probeComputerInfoSync(
+                lanUrl,
+                pairCode = pairCode,
+                reason = reason
+            ) ?: TrustCandidate(
+                url = lanUrl,
+                lanUrl = lanUrl,
+                tunnelUrl = tunnelUrl,
+                relayUrl = relayUrl,
+                pcDeviceId = pcDeviceId,
+                computerName = compName,
+                hostname = host,
+                fingerprint = fp,
+                pairCode = pairCode,
+                reason = reason
+            )
+            BridgeTrustManager.emitTrustCandidate(cand, force = false)
         }
     }
 
@@ -176,59 +212,62 @@ object BridgeAutoDiscovery {
         synchronized(discoveryLock) {
             var result = DiscoveryResult(false)
             try {
-                var existingUrl = AppPrefs.bridgeUrl(app)
-                var existingToken = AppPrefs.bridgeToken(app)
-                var savedRelayUrl = AppPrefs.bridgeRelayUrl(app)
-                if (savedRelayUrl.isEmpty()) {
-                    val configuredRelay = BuildConfig.BOOTSTRAP_RELAY_URL.trim().trimEnd('/')
-                    if (configuredRelay.startsWith("https://", ignoreCase = true)) {
-                        AppPrefs.saveBridgeRelayUrl(app, configuredRelay)
-                        savedRelayUrl = configuredRelay
-                    }
-                }
-                if (existingToken.isEmpty()) {
-                    val bootstrapped = tryBootstrapFromCloudRun(app)
-                    if (bootstrapped != null) {
-                        updateConnected(true)
-                        return bootstrapped
-                    }
-                    existingUrl = AppPrefs.bridgeUrl(app)
-                    existingToken = AppPrefs.bridgeToken(app)
-                    savedRelayUrl = AppPrefs.bridgeRelayUrl(app)
-                }
-                if (!force && existingUrl.isNotEmpty() && existingToken.isNotEmpty()) {
-                    // If currently on Cloud Run fallback, check if Cloudflare has recovered so normal traffic returns to Cloudflare.
-                    if (savedRelayUrl.isNotEmpty() && existingUrl.equals(savedRelayUrl, ignoreCase = true)) {
-                        val promoted = tryPromoteFromRelayDirectory(app, savedRelayUrl, existingToken, allowRelayFallback = false)
-                        if (promoted != null) {
-                            updateConnected(true)
-                            return DiscoveryResult(true, promoted, "")
+                val trustedComputers = TrustedComputerStore.list(app)
+                if (trustedComputers.isNotEmpty()) {
+                    val activeId = TrustedComputerStore.activeComputer(app)?.pcDeviceId ?: ""
+                    val ordered = trustedComputers.sortedBy { if (it.pcDeviceId == activeId) 0 else 1 }
+                    for (comp in ordered) {
+                        if (comp.status == ComputerStatus.TRUST_EXPIRED || comp.isTemporaryExpired()) {
+                            for (u in listOf(comp.activeUrl, comp.lanUrl, comp.tunnelUrl).map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()) {
+                                val probed = BridgeTrustManager.probeComputerInfoSync(u, reason = "trust_expired")
+                                if (probed != null) {
+                                    BridgeTrustManager.emitTrustCandidate(
+                                        probed.copy(
+                                            pcDeviceId = probed.pcDeviceId.ifBlank { comp.pcDeviceId },
+                                            computerName = probed.computerName.ifBlank { comp.computerName },
+                                            hostname = probed.hostname.ifBlank { comp.hostname },
+                                            fingerprint = probed.fingerprint.ifBlank { comp.fingerprint },
+                                            reason = "trust_expired"
+                                        ),
+                                        force = force
+                                    )
+                                    break
+                                }
+                            }
+                            continue
+                        }
+                        val tok = TrustedComputerStore.tokenFor(app, comp.pcDeviceId)
+                        if (tok.isBlank()) continue
+                        val candidateUrls = LinkedHashSet<String>()
+                        for (u in listOf(comp.activeUrl, comp.lanUrl, comp.tunnelUrl, comp.relayUrl)) {
+                            val clean = u.trim().trimEnd('/')
+                            if (clean.isNotEmpty()) candidateUrls.add(clean)
+                        }
+                        for (u in candidateUrls) {
+                            if (isBridgeHealthy(app, u, tok, comp.pcDeviceId, forcePrompt = force)) {
+                                if (AppPrefs.bridgeUrl(app) != u) AppPrefs.saveBridgeUrl(app, u)
+                                updateConnected(true)
+                                return DiscoveryResult(true, u, comp.displayName())
+                            }
+                        }
+                        if (comp.relayUrl.isNotBlank()) {
+                            val resolved = tryPromoteFromRelayDirectory(app, comp.relayUrl, tok, allowRelayFallback = true)
+                            if (resolved != null &&
+                                isBridgeHealthy(app, resolved, tok, comp.pcDeviceId, forcePrompt = force)) {
+                                updateConnected(true)
+                                return DiscoveryResult(true, resolved, comp.displayName())
+                            }
                         }
                     }
-                    if (isBridgeHealthy(existingUrl, existingToken)) {
-                        updateConnected(true)
-                        return DiscoveryResult(true, existingUrl, "")
-                    }
-                }
-                // Automatic failover across remembered LAN and Cloudflare Tunnel endpoints first.
-                if (existingToken.isNotEmpty()) {
-                    val candidates = LinkedHashSet<String>()
-                    candidates.add(AppPrefs.bridgeLanUrl(app))
-                    candidates.add(AppPrefs.bridgeTunnelUrl(app))
-                    for (candidate in candidates) {
-                        if (candidate.isNotEmpty() && candidate != existingUrl && isBridgeHealthy(candidate, existingToken)) {
-                            AppPrefs.saveBridgeUrl(app, candidate)
-                            Log.i(TAG, "Bridge failover succeeded -> $candidate")
+                } else {
+                    // Strict upgrade for legacy paired computer: never auto-bootstrap or auto-connect.
+                    // A healthy legacy endpoint surfaces trust_required and emits the one-time Trust Dialog.
+                    val legacyUrl = AppPrefs.bridgeUrl(app)
+                    val legacyToken = AppPrefs.bridgeToken(app)
+                    if (legacyUrl.isNotBlank() && legacyToken.isNotBlank()) {
+                        if (isBridgeHealthy(app, legacyUrl, legacyToken, forcePrompt = force)) {
                             updateConnected(true)
-                            return DiscoveryResult(true, candidate, "")
-                        }
-                    }
-                    // Dual-insurance Cloud Run lookup: fetch latest verified Cloudflare URL, or seamlessly fail over to Cloud Run tunnel.
-                    if (savedRelayUrl.isNotEmpty()) {
-                        val resolved = tryPromoteFromRelayDirectory(app, savedRelayUrl, existingToken, allowRelayFallback = true)
-                        if (resolved != null) {
-                            updateConnected(true)
-                            return DiscoveryResult(true, resolved, "")
+                            return DiscoveryResult(true, legacyUrl, "")
                         }
                     }
                 }
@@ -239,22 +278,39 @@ object BridgeAutoDiscovery {
                     val relayUrl = announced.optString("relay_url", "").trim().trimEnd('/')
                     val host = announced.optString("host", "").trim()
                     val pairCode = announced.optString("pair_code", "").trim()
+                    val pcDeviceId = announced.optString("pc_device_id", "").trim()
+                    val compName = announced.optString("computer_name", "").trim()
+                    val fp = announced.optString("fingerprint", "").trim()
+                    val pairWindowOpen = announced.optBoolean("pair_window_open", false)
                     if (url.isNotEmpty()) AppPrefs.saveBridgeLanUrl(app, url)
                     if (tunnelUrl.isNotEmpty()) AppPrefs.saveBridgeTunnelUrl(app, tunnelUrl)
                     if (relayUrl.startsWith("https://", ignoreCase = true)) AppPrefs.saveBridgeRelayUrl(app, relayUrl)
-                    if (url.isNotEmpty() && pairCode.isNotEmpty()) {
-                        val exchangedToken = exchangePairCode(app, url, pairCode)
-                        if (exchangedToken.isNotEmpty()) {
-                            AppPrefs.saveBridgeUrl(app, url)
-                            AppPrefs.saveBridgeToken(app, exchangedToken)
-                            Log.i(TAG, "Auto-paired PC Bridge at $url ($host)")
-                            result = DiscoveryResult(true, url, host)
-                            updateConnected(true)
-                        }
-                    } else if (url.isNotEmpty() && existingToken.isNotEmpty() && isBridgeHealthy(url, existingToken)) {
+                    val trustedMatch = if (pcDeviceId.isNotEmpty()) TrustedComputerStore.findById(app, pcDeviceId) else null
+                    val matchedToken = if (trustedMatch != null) TrustedComputerStore.tokenFor(app, pcDeviceId) else ""
+                    if (url.isNotEmpty() && trustedMatch != null && matchedToken.isNotEmpty() &&
+                        isBridgeHealthy(app, url, matchedToken, pcDeviceId, forcePrompt = force)) {
                         AppPrefs.saveBridgeUrl(app, url)
-                        result = DiscoveryResult(true, url, host)
+                        result = DiscoveryResult(true, url, trustedMatch.displayName().ifBlank { host })
                         updateConnected(true)
+                    } else if (url.isNotEmpty() && (pairCode.isNotEmpty() || pairWindowOpen)) {
+                        val reason = if (trustedMatch != null && trustedMatch.status == ComputerStatus.TRUST_EXPIRED) "trust_expired" else "new"
+                        val cand = BridgeTrustManager.probeComputerInfoSync(
+                            url,
+                            pairCode = pairCode,
+                            reason = reason
+                        ) ?: TrustCandidate(
+                            url = url,
+                            lanUrl = url,
+                            tunnelUrl = tunnelUrl,
+                            relayUrl = relayUrl,
+                            pcDeviceId = pcDeviceId.ifEmpty { trustedMatch?.pcDeviceId ?: "" },
+                            computerName = compName.ifEmpty { host.ifEmpty { trustedMatch?.computerName ?: "" } },
+                            hostname = host,
+                            fingerprint = fp,
+                            pairCode = pairCode,
+                            reason = reason
+                        )
+                        BridgeTrustManager.emitTrustCandidate(cand, force = force)
                     }
                 }
                 if (!result.connected) updateConnected(false)
@@ -354,6 +410,12 @@ object BridgeAutoDiscovery {
     fun triggerPcReconnect(context: Context, onDone: ((ReconnectResult) -> Unit)? = null) {
         val app = context.applicationContext
         Thread({
+            // If PC Bridge is already reachable and passes dual-gate check, connect immediately without restarting it.
+            val quickCheck = discoverAndPairSync(app, force = true)
+            if (quickCheck.connected) {
+                mainHandler.post { onDone?.invoke(ReconnectResult(true, false)) }
+                return@Thread
+            }
             var token = AppPrefs.bridgeToken(app).trim()
             if (token.isEmpty()) {
                 val bootstrapped = tryBootstrapFromCloudRun(app)
@@ -442,6 +504,7 @@ object BridgeAutoDiscovery {
         val relayUrl = AppPrefs.bridgeRelayUrl(app)
             .ifBlank { BuildConfig.BOOTSTRAP_RELAY_URL.trim().trimEnd('/') }
         val bootstrapKey = BuildConfig.BOOTSTRAP_KEY.trim()
+        if (TrustedComputerStore.list(app).isEmpty()) return null
         if (!relayUrl.startsWith("https://", ignoreCase = true) || bootstrapKey.isEmpty()) return null
         val authHdr = buildBootstrapAuthHeader()
         if (authHdr.isEmpty()) return null
@@ -477,7 +540,14 @@ object BridgeAutoDiscovery {
 
             val preferred = listOf(cfUrl, lanUrl, envRelay)
                 .filter { it.isNotEmpty() }
-                .firstOrNull { isBridgeHealthy(it, bridgeToken) }
+                .firstOrNull {
+                    isBridgeHealthy(
+                        app,
+                        it,
+                        bridgeToken,
+                        TrustedComputerStore.findByUrl(app, it)?.pcDeviceId ?: ""
+                    )
+                }
                 ?: cfUrl.ifBlank { lanUrl.ifBlank { envRelay } }
             if (preferred.isNotEmpty()) {
                 AppPrefs.saveBridgeUrl(app, preferred)
@@ -538,7 +608,8 @@ object BridgeAutoDiscovery {
         val updatedAt = info.optLong("updated_at", 0L)
 
         if (cfHealthy && cfUrl.startsWith("https://", ignoreCase = true)) {
-            if (PushService.verifyBridgeIdentity(cfUrl, token) && isBridgeHealthy(cfUrl, token)) {
+            if (PushService.verifyBridgeIdentity(cfUrl, token) &&
+                isBridgeHealthy(app, cfUrl, token, TrustedComputerStore.findByUrl(app, cfUrl)?.pcDeviceId ?: "")) {
                 AppPrefs.saveBridgeTunnelUrl(app, cfUrl)
                 AppPrefs.saveBridgeUrl(app, cfUrl)
                 if (updatedAt > 0L) AppPrefs.saveBridgeUrlUpdatedAt(app, updatedAt)
@@ -547,7 +618,8 @@ object BridgeAutoDiscovery {
             }
         }
         if (allowRelayFallback && (fallbackActive || pcConnected)) {
-            if (PushService.verifyBridgeIdentity(cleanRelay, token) && isBridgeHealthy(cleanRelay, token)) {
+            if (PushService.verifyBridgeIdentity(cleanRelay, token) &&
+                isBridgeHealthy(app, cleanRelay, token, TrustedComputerStore.findByUrl(app, cleanRelay)?.pcDeviceId ?: "")) {
                 AppPrefs.saveBridgeUrl(app, cleanRelay)
                 if (updatedAt > 0L) AppPrefs.saveBridgeUrlUpdatedAt(app, updatedAt)
                 Log.i(TAG, "Dual-insurance failover switched Bridge to Cloud Run fallback $cleanRelay")
@@ -578,23 +650,13 @@ object BridgeAutoDiscovery {
         }
     }
 
-    private fun isBridgeHealthy(baseUrl: String, token: String): Boolean {
-        return try {
-            val conn = LocalSmartDnsProxy.openSmartHttpConnection("${baseUrl.trimEnd('/')}/health").apply {
-                requestMethod = "GET"
-                connectTimeout = 1500
-                readTimeout = 1500
-                setRequestProperty("X-Bridge-Token", token)
-            }
-            try {
-                conn.responseCode in 200..299
-            } finally {
-                conn.disconnect()
-            }
-        } catch (_: Exception) {
-            false
-        }
-    }
+    private fun isBridgeHealthy(
+        app: Context,
+        baseUrl: String,
+        token: String,
+        expectedPcId: String = "",
+        forcePrompt: Boolean = false
+    ): Boolean = BridgeTrustManager.checkDualGateHealth(app, baseUrl, token, expectedPcId, forcePrompt)
 
     private fun broadcastProbe(): JSONObject? {
         var socket: DatagramSocket? = null

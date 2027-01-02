@@ -89,6 +89,18 @@ class ConversationsView(context: Context) : FrameLayout(context) {
         remoteInstances = list
         // The lobby URL (/remote) names no computer: keep the one picked in the pill.
         if (current.isNotBlank()) currentInstanceId = current
+        val mapChanged = ConversationDeviceParser.registerInstances(context, list.map { it.id to it.name })
+        if (mapChanged && allItems.isNotEmpty()) {
+            var anyItemChanged = false
+            allItems = allItems.map { item ->
+                val parsed = ConversationDeviceParser.extractDevice(null, item.preview, item.url, item.id)
+                if (parsed.deviceKey != item.deviceKey || parsed.deviceLabel != item.deviceLabel) {
+                    anyItemChanged = true
+                    item.copy(deviceKey = parsed.deviceKey, deviceLabel = parsed.deviceLabel, cleanPreview = parsed.cleanPreview)
+                } else item
+            }
+            if (anyItemChanged) renderList()
+        }
     }
 
     /** The official page moved to another computer; keep the known list until the next poll. */
@@ -754,8 +766,19 @@ class ConversationsView(context: Context) : FrameLayout(context) {
      * Compact red banner under the search bar; null hides it. [dashedWord] gets a dashed underline
      * and the whole banner is tappable when [onClick] is set.
      */
-    fun setConnectionBanner(message: String?, dashedWord: String? = null, onClick: (() -> Unit)? = null) {
+    fun setConnectionBanner(message: String?, dashedWord: String? = null, loading: Boolean = false, onClick: (() -> Unit)? = null) {
         val text = message?.trim().orEmpty()
+        if (loading && text.isNotEmpty()) {
+            val sp = (connectionBanner.compoundDrawablesRelative[0] as? BannerSpinnerDrawable)
+                ?: BannerSpinnerDrawable(0xFF5F4B00.toInt(), context.shellDp(14)).also {
+                    connectionBanner.setCompoundDrawablesRelative(it, null, null, null)
+                    connectionBanner.compoundDrawablePadding = context.shellDp(8)
+                }
+            sp.start()
+        } else {
+            (connectionBanner.compoundDrawablesRelative[0] as? BannerSpinnerDrawable)?.stop()
+            connectionBanner.setCompoundDrawablesRelative(null, null, null, null)
+        }
         if (text.isEmpty()) {
             if (connectionBanner.visibility == View.VISIBLE) {
                 connectionBanner.animate().cancel()
@@ -895,6 +918,7 @@ class ConversationsView(context: Context) : FrameLayout(context) {
             } else {
                 JSONObject(json).optJSONArray("items") ?: JSONArray()
             }
+            ConversationDeviceParser.learnFromArray(context, array)
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
                 val id = obj.optString("id", "").trim()
@@ -925,7 +949,8 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                 val explicitDevice = listOf("device", "deviceName", "host", "machine", "computerName")
                     .mapNotNull { key -> obj.optString(key).trim().takeIf { it.isNotEmpty() } }
                     .firstOrNull()
-                val parsedDevice = ConversationDeviceParser.extractDevice(explicitDevice, preview, url)
+                val parsedDevice = ConversationDeviceParser.extractDevice(explicitDevice, preview, url, id)
+                val rawTimeText = obj.optString("timeText", "").trim().take(40)
                 result.add(
                     ConversationItem(
                         id = id.ifEmpty { url },
@@ -933,8 +958,8 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                         preview = preview.take(240),
                         url = url,
                         pinned = obj.optBoolean("pinned", false),
-                        updatedAt = obj.optLong("updatedAt", 0L),
-                        timeText = obj.optString("timeText", "").trim().take(40),
+                        updatedAt = ConversationDeviceParser.sanitizeUpdatedAt(obj.optLong("updatedAt", 0L), rawTimeText),
+                        timeText = rawTimeText,
                         unread = obj.optBoolean("unread", false),
                         running = isRunning,
                         deviceKey = parsedDevice.deviceKey,
@@ -1300,12 +1325,13 @@ class ConversationsView(context: Context) : FrameLayout(context) {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = context.shellDp(4) }
         }
-        val baseSubtitle = item.cleanPreview.ifEmpty { item.preview }
-        val displaySubtitle = if (item.accountLabel.isNotBlank() && item.deviceKey != ConversationDeviceParser.KEY_REMOTE) {
-            if (baseSubtitle.isNotBlank()) "${item.accountLabel} · $baseSubtitle" else "${item.accountLabel} · ${item.deviceLabel}"
-        } else {
-            baseSubtitle
+        // Second line: first name on the far left, then full official computer name (or "Remote" for cloud); time stays right.
+        val deviceDisplay = when {
+            item.deviceKey == ConversationDeviceParser.KEY_REMOTE -> ConversationDeviceParser.LABEL_REMOTE
+            item.deviceKey.isNotBlank() && !item.deviceKey.startsWith("pc-") -> item.deviceKey
+            else -> item.deviceLabel
         }
+        val displaySubtitle = listOf(item.accountLabel, deviceDisplay).filter { it.isNotBlank() }.joinToString(" · ")
         val previewText = TextView(context).apply {
             text = displaySubtitle
             setTextColor(palette.textSecondary)
@@ -2013,4 +2039,36 @@ private class FadeMaskView(context: Context) : View(context) {
             )
         }
     }
+}
+
+/** Small rotating arc used in the connection banner while auto-repair is in progress. */
+private class BannerSpinnerDrawable(color: Int, private val sizePx: Int) : android.graphics.drawable.Drawable(), android.graphics.drawable.Animatable {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = color
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeWidth = sizePx / 8f
+    }
+    private var angle = 0f
+    private val animator = ValueAnimator.ofFloat(0f, 360f).apply {
+        duration = 900L
+        repeatCount = ValueAnimator.INFINITE
+        interpolator = android.view.animation.LinearInterpolator()
+        addUpdateListener { angle = it.animatedValue as Float; invalidateSelf() }
+    }
+    init { setBounds(0, 0, sizePx, sizePx) }
+    override fun draw(canvas: Canvas) {
+        val pad = paint.strokeWidth
+        val r = android.graphics.RectF(pad, pad, sizePx - pad, sizePx - pad)
+        canvas.drawArc(r, angle, 270f, false, paint)
+    }
+    override fun getIntrinsicWidth() = sizePx
+    override fun getIntrinsicHeight() = sizePx
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+    override fun setColorFilter(cf: android.graphics.ColorFilter?) { paint.colorFilter = cf }
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
+    override fun start() { if (!animator.isStarted) animator.start() }
+    override fun stop() { animator.cancel() }
+    override fun isRunning() = animator.isRunning
 }

@@ -239,3 +239,8 @@ app/src/main/java/com/antigravity/remoteapp/LocalSmartDnsProxy.kt
 app/src/main/java/com/antigravity/remoteapp/TunFakeIpCompat.kt
 app/src/main/assets/webrtc_tun_fix.js
 app/src/main/java/com/antigravity/remoteapp/AttachmentUtils.kt
+# --- Incremental additions for v0.3.5 ---
+app/src/main/java/com/antigravity/remoteapp/BridgeTrustDialogs.kt
+app/src/main/java/com/antigravity/remoteapp/BridgeTrustManager.kt
+app/src/main/java/com/antigravity/remoteapp/TrustedComputerStore.kt
+pc/trust_store.py

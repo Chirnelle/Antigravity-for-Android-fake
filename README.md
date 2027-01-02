@@ -324,6 +324,12 @@ adb shell am start -W -n com.antigravity.remoteapp/.MainActivity
   # 若同时使用 Tailscale（可选）
   sudo ufw allow in on tailscale0 to any port 19876:19877 proto tcp
   ```
+- **安装 PC Bridge 插件（推荐）**：PC Bridge 已内置进 `antigravity-remote-bridge` 插件，安装后无需再保留源码仓库即可运行。
+  ```bash
+  python3 pc/install_plugin.py            # 首次安装：复制插件，并内置 pc/、relay/、templates/
+  python3 pc/install_plugin.py --update   # 更新：覆盖代码，保留 Token、端口、FCM/中继等运行状态
+  ```
+  安装时会把仓库 `pc/` 里已有的 `bridge-token.txt`、`bridge-port.txt` 等状态文件迁移到插件目录（仅当插件里还没有），手机无需重新配对。安装后重启 Antigravity，插件即从自带的 `pc/` 启动 Bridge。
 - **启动 PC Bridge 守护并首次配对**：
   ```bash
   # Linux（Windows 请将 python3 替换为 python）

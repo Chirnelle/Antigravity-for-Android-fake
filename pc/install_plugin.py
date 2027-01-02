@@ -79,6 +79,58 @@ def whitelist_files(source: Path) -> list[Path]:
     return [p for p in unique if p.is_file()]
 
 
+BUNDLE_PC_SUFFIXES = (".py", ".sh", ".cmd", ".ps1", ".html", ".mjs")
+BUNDLE_RELAY_FILES = ("Dockerfile", "package.json", "server.mjs", "README.md")
+# Runtime state that must survive plugin updates and is migrated from the repo checkout once.
+STATE_FILES = (
+    "bridge-token.txt", "bridge-port.txt", "relay-url.txt", "relay-token.txt", "bootstrap-key.txt",
+    "fcm-service-account.json", "fcm-client-config.json", "cloudflared-token.txt",
+    "bridge-tunnel-url.txt", "device_token.txt", "fcm_devices.json",
+    "trusted-devices.json", "pc-device-id.txt",
+)
+
+
+def bundle_files() -> list[tuple[Path, Path]]:
+    """PC Bridge code bundled INTO the plugin: (source file, path relative to the plugin root)."""
+    pc = REPO_ROOT / "pc"
+    if not (pc / "bridge_server.py").is_file():
+        return []
+    out: list[tuple[Path, Path]] = []
+    for path in sorted(pc.iterdir()):
+        if (path.is_file() and path.suffix.lower() in BUNDLE_PC_SUFFIXES
+                and not path.name.startswith("test_") and not path.name.startswith("~")):
+            out.append((path, Path("pc") / path.name))
+    for name in BUNDLE_RELAY_FILES:
+        f = REPO_ROOT / "relay" / name
+        if f.is_file():
+            out.append((f, Path("relay") / name))
+    tpl = REPO_ROOT / "templates"
+    if tpl.is_dir():
+        for f in sorted(tpl.glob("*.json")):
+            out.append((f, Path("templates") / f.name))
+    return out
+
+
+def migrate_state(target: Path) -> list[str]:
+    """Copy bridge runtime state from the repo checkout when the plugin copy has none (keeps pairing valid)."""
+    moved: list[str] = []
+    src_dir = REPO_ROOT / "pc"
+    dst_dir = target / "pc"
+    if not src_dir.is_dir() or src_dir.resolve() == dst_dir.resolve():
+        return moved
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for name in STATE_FILES:
+        src, dst = src_dir / name, dst_dir / name
+        if src.is_file() and not dst.exists():
+            shutil.copy2(src, dst)
+            try:
+                os.chmod(dst, 0o600)
+            except OSError:
+                pass
+            moved.append(name)
+    return moved
+
+
 def find_sibling_conflicts(target: Path) -> list[Path]:
     parent = target.parent
     if not parent.is_dir():
@@ -113,6 +165,8 @@ def print_plan(source: Path, target: Path, mode: str, files: list[Path],
         print("files to copy:")
         for path in files:
             print(f"  {path.relative_to(source).as_posix()}")
+        for _src, rel in bundle_files():
+            print(f"  {rel.as_posix()}  (bundled PC Bridge)")
     else:
         print("target kind: " + ("link" if is_link(target) else "directory"))
     print(f"status: {'CONFLICT' if conflicts else 'OK'}")
@@ -129,6 +183,15 @@ def copy_install(source: Path, target: Path, files: list[Path]) -> None:
         dest = target / path.relative_to(source)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, dest)
+    bundled = bundle_files()
+    for src, rel in bundled:
+        dest = target / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+    if bundled:
+        moved = migrate_state(target)
+        print(f"bundled PC Bridge: {len(bundled)} files (pc/, relay/, templates/)"
+              + (f"; migrated state: {', '.join(moved)}" if moved else ""))
     name = read_plugin_name(target)
     if name != PLUGIN_NAME:
         raise RuntimeError(f"post-copy verification failed for {target / 'plugin.json'}")
@@ -213,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="print the plan only, write nothing")
     parser.add_argument("--mode", choices=("copy", "junction", "symlink"), default="copy")
     parser.add_argument("--uninstall", action="store_true")
+    parser.add_argument("--update", action="store_true",
+                        help="re-sync code into an existing copy install (runtime state is preserved)")
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     parser.add_argument("--target", type=Path, default=DEFAULT_TARGET)
     args = parser.parse_args(argv)
@@ -242,7 +307,8 @@ def main(argv: list[str] | None = None) -> int:
 
         files = validate_source(source)
         conflicts = []
-        if is_link(target) or target.exists():
+        updating = args.update and target.is_dir() and not is_link(target) and read_plugin_name(target) == PLUGIN_NAME
+        if not updating and (is_link(target) or target.exists()):
             conflicts.append(f"target already exists (already installed or conflict): {target}")
         conflicts.extend(
             f"another directory declares name={PLUGIN_NAME!r}: {p}"
@@ -263,6 +329,16 @@ def main(argv: list[str] | None = None) -> int:
         else:
             copy_install(source, target, files)
             print(f"installed {len(files)} files to {target}")
+            autostart_script = target / "pc" / "bridge_autostart.py"
+            if autostart_script.is_file():
+                try:
+                    subprocess.run(
+                        [sys.executable, str(autostart_script), "--install-startup"],
+                        check=False,
+                        timeout=20,
+                    )
+                except Exception as exc:
+                    print(f"notice: guardian setup skipped: {exc}", file=sys.stderr)
         return 0
     except (OSError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -36,6 +36,11 @@ data class AccountSlot(
     fun displayName(): String =
         name.ifBlank { email.substringBefore('@') }
 
+    /** First name for list tags (falls back to the email local-part when no display name is known). */
+    fun firstName(): String =
+        name.trim().split(Regex("\\s+")).firstOrNull { it.isNotBlank() }
+            ?: email.substringBefore('@').trim()
+
     fun shortBadge(): String =
         email.substringBefore('@').ifBlank { displayName() }.take(18)
 
@@ -60,6 +65,7 @@ object AccountRegistry {
 
     const val DEFAULT_ACCOUNT_ID = "default"
     const val DEFAULT_PROFILE_NAME = Profile.DEFAULT_PROFILE_NAME
+    const val MAX_ACCOUNTS = 10
 
     private val lock = Any()
 
@@ -106,6 +112,12 @@ object AccountRegistry {
         ensureInitializedLocked(context)
     }
 
+    fun canAddMore(context: Context): Boolean = list(context).size < MAX_ACCOUNTS
+
+    /** Signed-in slots whose email looks like a real address (used for account sync/priority). */
+    fun signedInSlots(context: Context): List<AccountSlot> =
+        list(context).filter { it.isSignedIn() && it.email.contains('@') }
+
     fun activeSlot(context: Context): AccountSlot = synchronized(lock) {
         val slots = ensureInitializedLocked(context)
         val activeId = activeAccountId(context)
@@ -119,6 +131,37 @@ object AccountRegistry {
         val clean = email.trim()
         if (clean.isEmpty()) return null
         return list(context).firstOrNull { it.email.equals(clean, ignoreCase = true) }
+    }
+
+    /**
+     * Lowercase SHA-256 hex of the normalized (trimmed, lowercased) email. Returns "" when the
+     * value is not a plausible email address, so callers can skip blank hashes safely.
+     */
+    fun emailHash(email: String): String {
+        val clean = email.trim().lowercase()
+        if (!clean.contains('@') || clean.any { it.isWhitespace() }) return ""
+        return try {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            val bytes = digest.digest(clean.toByteArray(Charsets.UTF_8))
+            buildString(bytes.size * 2) {
+                for (b in bytes) {
+                    val v = b.toInt() and 0xFF
+                    append("0123456789abcdef"[v ushr 4])
+                    append("0123456789abcdef"[v and 0x0F])
+                }
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun signedInEmailHashes(context: Context): Set<String> =
+        signedInSlots(context).map { emailHash(it.email) }.filter { it.isNotBlank() }.toSet()
+
+    fun findByEmailHash(context: Context, hash: String): AccountSlot? {
+        val clean = hash.trim().lowercase()
+        if (clean.isEmpty()) return null
+        return list(context).firstOrNull { emailHash(it.email) == clean }
     }
 
     fun createOrUpdateSlot(
@@ -144,6 +187,9 @@ object AccountRegistry {
                 lastUsedAt = now
             ).also { slots[existingIdx] = it }
         } else {
+            if (slots.size >= MAX_ACCOUNTS) {
+                throw IllegalStateException("Maximum of $MAX_ACCOUNTS accounts reached")
+            }
             AccountSlot(
                 id = id,
                 profileName = profileName,

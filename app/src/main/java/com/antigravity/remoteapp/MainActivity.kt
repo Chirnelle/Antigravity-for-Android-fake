@@ -211,6 +211,10 @@ class MainActivity : AppCompatActivity() {
     private var pendingSettingsCard: Boolean = false
     private var pendingOpenConversationUrl: String? = null
     private var settingsFallbackRunnable: Runnable? = null
+    private var trustDialog: android.app.AlertDialog? = null
+    private var pcAccountMatchedListener: ((String, AccountSlot) -> Unit)? = null
+    private var trustPromptListener: ((TrustCandidate) -> Unit)? = null
+    private var computersChangedListener: (() -> Unit)? = null
     private lateinit var conversationOverlay: ConversationOverlayView
     private var allowWebViewRendering: Boolean = false
     private var pendingConversationSendId: String = ""
@@ -295,6 +299,9 @@ class MainActivity : AppCompatActivity() {
     // ---- Conversation-list connection banner (red, under the search bar) ----
     private var conversationsSyncedSinceArm = false
     private var conversationsStalled = false
+    private var bannerProblemSince = 0L
+    private var bannerGraceRunnable: Runnable? = null
+    private val BANNER_GRACE_MS = 8_000L
     private var conversationsSyncWatchdog: Runnable? = null
     private val conversationsSyncTimeoutMs = 20_000L
 
@@ -303,6 +310,17 @@ class MainActivity : AppCompatActivity() {
         val onboarding = isOnboardingPage()
         val netIssue = !ConnectionSupervisor.isOnline || webLoadErrorUrl.isNotBlank() || conversationsStalled
         val bridgeOffline = !BridgeAutoDiscovery.isBridgeConnected
+        val proxyCase = lastProxyResult?.let { it.isUnhandledIssue || (netIssue && (it.isProxyLikely || it.isDnsBroken)) } == true
+        val nowUp = SystemClock.uptimeMillis()
+        val hasProblem = proxyCase || netIssue || bridgeOffline
+        if (!hasProblem) bannerProblemSince = 0L else if (bannerProblemSince == 0L) bannerProblemSince = nowUp
+        // Silent auto-repair: hide the banner during the retry grace period.
+        val graceEnd = bannerProblemSince + BANNER_GRACE_MS
+        val attempting = hasProblem && (nowUp < graceEnd || nowUp < conversationsRetryingUntil)
+        bannerGraceRunnable?.let { uiHandler.removeCallbacks(it) }
+        bannerGraceRunnable = null
+        val blockReason = BridgeTrustManager.lastBlockReason
+        val pendingCand = BridgeTrustManager.lastPendingCandidate
         when {
             onboarding && !conversationsSyncedSinceArm -> {
                 conversationsView.setConnectionBanner(
@@ -314,17 +332,34 @@ class MainActivity : AppCompatActivity() {
                     openOnboardingOverlay()
                 }
             }
-            lastProxyResult?.let { it.isUnhandledIssue || (netIssue && (it.isProxyLikely || it.isDnsBroken)) } == true ->
+            !onboarding && attempting -> {
+                conversationsView.setConnectionBanner(null)
+                val wait = maxOf(graceEnd, conversationsRetryingUntil) - nowUp
+                if (wait > 0) {
+                    val runnable = Runnable { updateConversationsConnectionBanner() }
+                    bannerGraceRunnable = runnable
+                    uiHandler.postDelayed(runnable, wait + 100L)
+                }
+            }
+            proxyCase ->
                 conversationsView.setConnectionBanner(
                     "Proxy/VPN issue detected, tap for advice",
                     "advice"
                 ) {
                     maybeDiagnoseProxyIssue(detail = lastProxyDetail, force = true, showDialog = true)
                 }
-            netIssue && SystemClock.uptimeMillis() < conversationsRetryingUntil ->
-                conversationsView.setConnectionBanner("Retrying…")
             netIssue ->
                 conversationsView.setConnectionBanner("Network issue, tap to retry", "retry") { retryConversationsNow() }
+            bridgeOffline && blockReason == "account_mismatch" ->
+                conversationsView.setConnectionBanner(
+                    "PC paused: different account on PC, tap to view",
+                    "view"
+                ) { openConnectionSubpage() }
+            bridgeOffline && (blockReason == "trust_required" || blockReason == "trust_expired") && pendingCand != null ->
+                conversationsView.setConnectionBanner(
+                    "Trust computer to connect PC Bridge, tap to review",
+                    "review"
+                ) { showTrustPrompt(pendingCand) }
             bridgeOffline ->
                 conversationsView.setConnectionBanner("PC Bridge disconnected, tap to reconnect", "reconnect") {
                     conversationsView.setConnectionBanner("Reconnecting PC Bridge…")
@@ -1454,6 +1489,10 @@ class MainActivity : AppCompatActivity() {
             PreloadCacheStore.warmUp(applicationContext)
         }.start()
         val bridgeConnListener: (Boolean) -> Unit = { connected ->
+            if (connected) {
+                trustDialog?.let { runCatching { it.dismiss() } }
+                trustDialog = null
+            }
             updateConversationsConnectionBanner()
             if (connected && ::nativeAutomationsView.isInitialized && nativeAutomationsView.visibility == View.VISIBLE) {
                 nativeAutomationsView.refreshFromPcBridge()
@@ -1465,6 +1504,34 @@ class MainActivity : AppCompatActivity() {
         BridgeAutoDiscovery.addConnectionListener(bridgeConnListener)
         BridgeAutoDiscovery.discoverAndPairIfNeeded(applicationContext)
         BridgeAutoDiscovery.startAutoReconnect(applicationContext)
+        WebViewHolder.setPcLoggedInAccountIds(TrustedComputerStore.connectedAccountIds(applicationContext))
+        WebViewHolder.onBackgroundConversationsSynced = { _ ->
+            if (::conversationsView.isInitialized) {
+                conversationsView.setConversationsJson(ShellCache.conversationsJsonMerged(this))
+            }
+        }
+        pcAccountMatchedListener = { _, slot ->
+            WebViewHolder.setPcLoggedInAccountIds(TrustedComputerStore.connectedAccountIds(applicationContext))
+            if (slot.id != AccountRegistry.activeAccountId(applicationContext)) {
+                WebViewHolder.ensureBackgroundHotSession(applicationContext, slot)
+            }
+            if (::profileView.isInitialized) profileView.refreshAccountList()
+            refreshConnectionState()
+            if (::conversationsView.isInitialized) {
+                conversationsView.setConversationsJson(ShellCache.conversationsJsonMerged(this))
+            }
+        }
+        trustPromptListener = { cand ->
+            if (isForeground && !isFinishing && !isDestroyed) showTrustPrompt(cand)
+        }
+        computersChangedListener = {
+            refreshConnectionState()
+            if (::profileView.isInitialized) profileView.refreshAccountList()
+            updateConversationsConnectionBanner()
+        }
+        pcAccountMatchedListener?.let { BridgeTrustManager.addPcAccountMatchedListener(it) }
+        trustPromptListener?.let { BridgeTrustManager.addTrustPromptListener(it) }
+        computersChangedListener?.let { BridgeTrustManager.addComputersChangedListener(it) }
 
         attachMainWebView()
         webContainer.addView(webTransitionVeil)
@@ -2008,6 +2075,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isForeground = false
+        trustDialog?.dismiss()
+        trustDialog = null
+        pcAccountMatchedListener?.let { BridgeTrustManager.removePcAccountMatchedListener(it) }
+        pcAccountMatchedListener = null
+        trustPromptListener?.let { BridgeTrustManager.removeTrustPromptListener(it) }
+        trustPromptListener = null
+        computersChangedListener?.let { BridgeTrustManager.removeComputersChangedListener(it) }
+        computersChangedListener = null
+        WebViewHolder.onBackgroundConversationsSynced = null
         proxyWarningDialog?.dismiss()
         proxyWarningDialog = null
         bridgeUrlReceiver?.let { runCatching { unregisterReceiver(it) } }
@@ -4613,16 +4689,30 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             return
         }
-        ShellDialog.showConfirm(
+        Toast.makeText(this, "Checking computer info…", Toast.LENGTH_SHORT).show()
+        BridgeTrustManager.probeComputerInfo(url, pairCode = code, reason = "qr") { probed ->
+            if (isFinishing || isDestroyed) return@probeComputerInfo
+            val cand = probed ?: TrustCandidate(url = url, pairCode = code, reason = "qr")
+            showTrustPrompt(cand)
+        }
+    }
+
+    private fun showTrustPrompt(candidate: TrustCandidate) {
+        if (isFinishing || isDestroyed) return
+        trustDialog?.let { if (it.isShowing) return }
+        trustDialog = BridgeTrustDialogs.showTrustComputerDialog(
             context = this,
             palette = ShellPalette.of(currentDark),
-            title = getString(R.string.bridge_pair_confirm_title),
-            message = getString(R.string.bridge_pair_confirm_msg, url),
-            positiveLabel = getString(R.string.bridge_pair_ok),
-            negativeLabel = getString(R.string.bridge_cancel),
-            isDestructive = false
+            candidate = candidate,
+            onScanQr = { launchQrScan() }
         ) {
-            pairBridgeWithCode(url, code)
+            trustDialog = null
+            BridgeClient.clearContextCache()
+            refreshConnectionState()
+            if (::profileView.isInitialized) profileView.refreshAccountList()
+            updateConversationsConnectionBanner()
+        }.also { dlg ->
+            dlg.setOnDismissListener { if (trustDialog === dlg) trustDialog = null }
         }
     }
 
@@ -5882,6 +5972,10 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Please update Android System WebView (119+) for multi-account support", Toast.LENGTH_LONG).show()
             return
         }
+        if (!AccountRegistry.canAddMore(this)) {
+            Toast.makeText(this, "Maximum of ${AccountRegistry.MAX_ACCOUNTS} accounts reached", Toast.LENGTH_LONG).show()
+            return
+        }
         try {
             val intent = android.accounts.AccountManager.newChooseAccountIntent(
                 null,
@@ -6451,6 +6545,20 @@ class MainActivity : AppCompatActivity() {
             cv.onRotatePairingQr = { promptRotatePairingQr() }
             cv.onDiagnostics = { showDiagnosticsDialog() }
             cv.onPcStatus = { showPcStatusDialog() }
+            cv.onTrustedComputerClick = { comp ->
+                BridgeTrustDialogs.showTrustedComputerDetailsDialog(
+                    context = this,
+                    palette = ShellPalette.of(currentDark),
+                    comp = comp,
+                    onScanQr = { launchQrScan() }
+                ) {
+                    refreshConnectionState()
+                    if (::profileView.isInitialized) profileView.refreshAccountList()
+                    updateConversationsConnectionBanner()
+                }
+            }
+            cv.onPendingCandidateClick = { cand -> showTrustPrompt(cand) }
+            cv.onScanNewComputer = { launchQrScan() }
             cv.onToggleLightweight = { next -> applyLightweightMode(next) }
             cv.onKeepAlivePermissions = {
                 when {
@@ -6490,6 +6598,7 @@ class MainActivity : AppCompatActivity() {
             batteryOptimizationIgnored = isIgnoringBatteryOptimizations(),
             notificationsAllowed = isNotificationPermissionGranted()
         )
+        connectionView?.refreshTrustedComputers(TrustedComputerStore.list(this), BridgeTrustManager.lastPendingCandidate)
     }
 
     private fun refreshNotificationState() {
@@ -8737,7 +8846,7 @@ class MainActivity : AppCompatActivity() {
         closeOnboardingOverlay(completed = false, refreshMain = false)
         val result = WebViewHolder.switchAccount(this, headlessEngineHost, target)
         result.webView.webViewClient = createMainWebViewClient()
-        val cachedConvs = ShellCache.conversationsJson(this, target.id)
+        val cachedConvs = ShellCache.conversationsJsonMerged(this, target.id)
         conversationsView.setConversationsJson(cachedConvs)
         conversationsView.setLoading(cachedConvs == "[]" && !result.wasHot)
         val cachedProfile = ShellCache.profileJson(this, target.id).ifBlank { target.toProfileJson() }

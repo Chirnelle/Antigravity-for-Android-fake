@@ -325,6 +325,12 @@ adb shell am start -W -n com.antigravity.remoteapp/.MainActivity
   # Optional: if also using Tailscale
   sudo ufw allow in on tailscale0 to any port 19876:19877 proto tcp
   ```
+- **Install the PC Bridge plugin (recommended)**: the PC Bridge is bundled inside the `antigravity-remote-bridge` plugin, so it runs without keeping the source repository around.
+  ```bash
+  python3 pc/install_plugin.py            # first install: copies the plugin and bundles pc/, relay/, templates/
+  python3 pc/install_plugin.py --update   # update: overwrites code, preserves token, port, FCM/relay state
+  ```
+  The installer migrates existing state files (`bridge-token.txt`, `bridge-port.txt`, ...) from the repo `pc/` into the plugin only if the plugin has none, so the phone does not need to be re-paired. Restart Antigravity afterwards and the plugin starts the Bridge from its own bundled `pc/`.
 - **Start PC Bridge supervisor and pair once**:
   ```bash
   # Linux (use `python` on Windows)
